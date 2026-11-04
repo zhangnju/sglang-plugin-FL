@@ -31,10 +31,14 @@ def _bind_is_available(fn, is_available_fn):
 
 
 def register_builtins(registry) -> None:
+    from . import radeon
     from .amd import AmdBackend
 
     backend = AmdBackend()
     is_avail = backend.is_available
+
+    def radeon_available(feature):
+        return lambda: is_avail() and radeon.feature_enabled(feature)
 
     registry.register_many(
         [
@@ -52,5 +56,18 @@ def register_builtins(registry) -> None:
                 "fused_recurrent_gated_delta_rule",
                 "fused_recurrent_gated_delta_rule_packed_decode",
             )
+        ]
+        + [
+            # Only available with radeon_ops installed and the feature switched on
+            # (SGLANG_FL_AMD_RADEON_OPS); otherwise these ops resolve as before.
+            OpImpl(
+                op_name=op_name,
+                impl_id="vendor.amd",
+                kind=BackendImplKind.VENDOR,
+                fn=_bind_is_available(getattr(backend, op_name), radeon_available(feature)),
+                vendor="amd",
+                priority=BackendPriority.VENDOR,
+            )
+            for op_name, feature in (("gemma_rms_norm", "norm"), ("topk", "topk"))
         ]
     )

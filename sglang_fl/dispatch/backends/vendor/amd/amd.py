@@ -24,6 +24,8 @@ import torch
 
 from sglang_fl.dispatch.backends import Backend
 
+from . import radeon
+
 
 class AmdBackend(Backend):
     _available: bool | None = None
@@ -53,11 +55,37 @@ class AmdBackend(Backend):
     # ==================== MoE ====================
 
     def fused_moe(self, obj, layer, dispatch_output):
+        # Small decode batches go to radeon_ops' fused GEMV when it is installed
+        # (see impl/fused_moe.py); everything else uses SGLang's Triton runner.
+        if radeon.feature_enabled("moe_decode"):
+            from .impl.fused_moe import fused_moe_radeon
+
+            return fused_moe_radeon(obj, layer, dispatch_output)
+
         from sglang_fl.dispatch.backends.vendor.cuda.impl.fused_moe import (
             fused_moe_cuda,
         )
 
         return fused_moe_cuda(obj, layer, dispatch_output)
+
+    def topk(self, obj, hidden_states, router_logits, *, num_token_non_padded=None,
+             expert_location_dispatch_info=None):
+        from .impl.topk import topk_radeon
+
+        return topk_radeon(
+            obj,
+            hidden_states,
+            router_logits,
+            num_token_non_padded=num_token_non_padded,
+            expert_location_dispatch_info=expert_location_dispatch_info,
+        )
+
+    # ==================== Normalization ====================
+
+    def gemma_rms_norm(self, obj, x, residual=None):
+        from .impl.gemma_rms_norm import gemma_rms_norm_radeon
+
+        return gemma_rms_norm_radeon(obj, x, residual)
 
     # ==================== FLA (Gated DeltaNet) ====================
 

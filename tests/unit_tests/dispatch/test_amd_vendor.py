@@ -67,11 +67,14 @@ def test_register_builtins_wires_availability(amd_backend_cls):
     register_builtins(registry)
     impls = registry.register_many.call_args.args[0]
 
-    assert {impl.op_name for impl in impls} == AMD_OPS
+    # The radeon_ops-backed ops (gemma_rms_norm, topk) have their own tests in
+    # test_amd_radeon_ops.py; here only the ops that need no extra library.
+    core = [impl for impl in impls if impl.op_name in AMD_OPS]
+    assert {impl.op_name for impl in core} == AMD_OPS
     assert all(impl.impl_id == "vendor.amd" and impl.vendor == "amd" for impl in impls)
     for available in (True, False):
         amd_backend_cls._available = available
-        assert all(impl.is_available() is available for impl in impls)
+        assert all(impl.is_available() is available for impl in core)
 
 
 # ---------------------------------------------------------------- patch.py

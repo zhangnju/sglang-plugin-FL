@@ -31,3 +31,18 @@ flagos_blacklist:
   - count_nonzero
   - mm
   - addmm
+
+# With radeon_ops installed the AMD backend has its own topk and gemma_rms_norm;
+# try it first. (default.flagos' topk raises on every call, so topk would
+# otherwise spend each call failing before reaching the fallback.) Without
+# radeon_ops the vendor implementations are unavailable and the order falls
+# through to flagos / reference as before.
+op_backends:
+  topk:
+    - vendor
+    - flagos
+    - reference
+  gemma_rms_norm:
+    - vendor
+    - flagos
+    - reference

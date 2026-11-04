@@ -1,0 +1,298 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Tests for the radeon_ops-backed AMD ops (GemmaRMSNorm, MoE decode GEMV, top-k
+# router). radeon_ops itself is replaced by a fake module, so these run anywhere;
+# the GPU numerics are checked on the target machine.
+
+import sys
+import types
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+
+from sglang_fl.dispatch.backends.vendor.amd import radeon
+
+
+@pytest.fixture(autouse=True)
+def _clear_cache():
+    clear = getattr(radeon._native_ok, "cache_clear", None)
+    if clear:
+        clear()
+    yield
+    clear = getattr(radeon._native_ok, "cache_clear", None)
+    if clear:
+        clear()
+
+
+@pytest.fixture
+def radeon_installed(monkeypatch):
+    monkeypatch.setattr(radeon, "_native_ok", lambda: True)
+
+
+# ---------------------------------------------------------------- feature switch
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, {"norm", "moe_decode", "topk"}),
+        ("1", {"norm", "moe_decode", "topk"}),
+        ("all", {"norm", "moe_decode", "topk"}),
+        ("0", set()),
+        ("off", set()),
+        ("", set()),
+        ("norm,topk", {"norm", "topk"}),
+        (" moe_decode ", {"moe_decode"}),
+        ("norm,bogus", {"norm"}),
+    ],
+)
+def test_enabled_features(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("SGLANG_FL_AMD_RADEON_OPS", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", value)
+    assert set(radeon._enabled_features()) == expected
+
+
+def test_feature_needs_the_native_library(monkeypatch):
+    monkeypatch.delenv("SGLANG_FL_AMD_RADEON_OPS", raising=False)
+    monkeypatch.setitem(sys.modules, "radeon_ops", None)  # import fails
+    assert radeon.feature_enabled("norm") is False
+
+
+def test_feature_enabled_with_library(monkeypatch, radeon_installed):
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")
+    assert radeon.feature_enabled("norm") is True
+    assert radeon.feature_enabled("topk") is False
+
+
+# ---------------------------------------------------------------- registration
+
+
+def test_radeon_ops_follow_the_feature_switch(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd.amd import AmdBackend
+    from sglang_fl.dispatch.backends.vendor.amd.register_ops import register_builtins
+
+    registry = MagicMock()
+    AmdBackend._available = True
+    try:
+        register_builtins(registry)
+        impls = {i.op_name: i for i in registry.register_many.call_args.args[0]}
+        assert {"gemma_rms_norm", "topk"} <= set(impls)
+
+        monkeypatch.setattr(radeon, "_native_ok", lambda: True)
+        monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")
+        assert impls["gemma_rms_norm"].is_available() is True
+        assert impls["topk"].is_available() is False
+
+        monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "0")
+        assert impls["gemma_rms_norm"].is_available() is False
+    finally:
+        AmdBackend._available = None
+
+
+def test_amd_yaml_prefers_vendor_topk_and_gemma_norm():
+    import yaml
+
+    from sglang_fl.dispatch.config import utils
+
+    cfg = yaml.safe_load(utils.get_config_path("amd").read_text())
+    for op in ("topk", "gemma_rms_norm"):
+        assert cfg["op_backends"][op][0] == "vendor"
+        assert "reference" in cfg["op_backends"][op]
+
+
+# ---------------------------------------------------------------- GemmaRMSNorm
+
+
+def _fake_radeon_ops(monkeypatch):
+    calls = []
+    fg = types.ModuleType("radeon_ops.flaggems")
+    fg.fused_rmsnorm = lambda x, w, eps: calls.append(("rms", x.shape, w.dtype, eps)) or x * 2
+    ro = types.ModuleType("radeon_ops")
+    ro.add_rms_norm = lambda x, r, w, eps: calls.append(("add", x.shape, w.dtype, eps)) or (x + 1, x + r)
+    ro.flaggems = fg
+    monkeypatch.setitem(sys.modules, "radeon_ops", ro)
+    monkeypatch.setitem(sys.modules, "radeon_ops.flaggems", fg)
+    return calls
+
+
+def _norm_obj(hidden=8):
+    return SimpleNamespace(weight=torch.nn.Parameter(torch.zeros(hidden)), variance_epsilon=1e-6)
+
+
+def test_gemma_norm_uses_one_plus_weight_and_flattens(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd.impl.gemma_rms_norm import (
+        gemma_rms_norm_radeon,
+    )
+
+    calls = _fake_radeon_ops(monkeypatch)
+    obj = _norm_obj()
+    obj.weight.data.fill_(0.5)
+    x = torch.ones(2, 3, 8)
+    out = gemma_rms_norm_radeon(obj, x)
+    assert out.shape == x.shape
+    assert calls == [("rms", (6, 8), torch.float32, 1e-6)]
+    assert torch.equal(obj._radeon_fused_weight[1], torch.full((8,), 1.5))
+
+
+def test_gemma_norm_with_residual_returns_both(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd.impl.gemma_rms_norm import (
+        gemma_rms_norm_radeon,
+    )
+
+    calls = _fake_radeon_ops(monkeypatch)
+    x, r = torch.ones(4, 8), torch.full((4, 8), 2.0)
+    out, new_r = gemma_rms_norm_radeon(_norm_obj(), x, r)
+    assert calls[0][0] == "add"
+    assert torch.equal(new_r, torch.full((4, 8), 3.0)) and out.shape == (4, 8)
+
+
+def test_gemma_norm_weight_cache_tracks_reloads():
+    from sglang_fl.dispatch.backends.vendor.amd.impl.gemma_rms_norm import (
+        _fused_weight,
+    )
+
+    obj = _norm_obj()
+    obj.gemma_weight = obj.weight.data + 1.0
+    first = _fused_weight(obj)
+    assert _fused_weight(obj) is first  # cached
+    # SGLang's loader copies in the new weight and assigns a fresh gemma_weight
+    obj.weight.data.copy_(torch.ones(8))
+    obj.gemma_weight = obj.weight.data + 1.0
+    assert torch.equal(_fused_weight(obj), torch.full((8,), 2.0))
+
+
+# ---------------------------------------------------------------- top-k router
+
+def _sglang_topk():
+    return pytest.importorskip("sglang.srt.layers.moe.topk")
+
+
+def _cfg(**kw):
+    base = dict(top_k=8)
+    base.update(kw)
+    return _sglang_topk().TopKConfig(**base)
+
+
+@pytest.mark.parametrize(
+    "kw, expected",
+    [
+        ({}, True),
+        ({"top_k": 10}, True),
+        ({"top_k": 6}, False),
+        ({"use_grouped_topk": True, "topk_group": 1, "num_expert_group": 1}, False),
+        ({"renormalize": False}, False),
+        ({"scoring_func": "sigmoid"}, False),
+        ({"correction_bias": torch.zeros(4)}, False),
+        ({"num_fused_shared_experts": 1}, False),
+        ({"torch_native": True}, False),
+    ],
+)
+def test_topk_fast_path_conditions(kw, expected):
+    from sglang_fl.dispatch.backends.vendor.amd.impl.topk import _plain_softmax_router
+
+    assert _plain_softmax_router(_cfg(**kw)) is expected
+
+
+def test_topk_falls_back_for_padded_tokens(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd.impl import topk as impl
+
+    sentinel = object()
+    monkeypatch.setattr(
+        "sglang_fl.dispatch.backends.vendor.cuda.impl.topk.topk_cuda",
+        lambda *a, **k: sentinel,
+    )
+    obj = SimpleNamespace(topk_config=_cfg())
+    out = impl.topk_radeon(
+        obj,
+        torch.zeros(1, 4),
+        torch.zeros(1, 256),
+        num_token_non_padded=torch.tensor(1),
+    )
+    assert out is sentinel
+
+
+# ---------------------------------------------------------------- MoE decode
+
+
+def _moe_inputs(tokens=1, dtype=torch.bfloat16, **cfg_kw):
+    cfg = dict(
+        activation="silu",
+        apply_router_weight_on_input=False,
+        gemm1_alpha=None,
+        routed_scaling_factor=None,
+    )
+    cfg.update(cfg_kw)
+    obj = SimpleNamespace(runner=SimpleNamespace(config=SimpleNamespace(**cfg)))
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros(2, 4, 4, dtype=dtype),
+        w2_weight=torch.zeros(2, 4, 2, dtype=dtype),
+        moe_ep_size=1,
+    )
+    topk = _sglang_topk().StandardTopKOutput(
+        torch.zeros(tokens, 8), torch.zeros(tokens, 8, dtype=torch.int32), None
+    )
+    out = SimpleNamespace(hidden_states=torch.zeros(tokens, 4, dtype=dtype), topk_output=topk)
+    return obj, layer, out
+
+
+@pytest.mark.parametrize(
+    "tokens, dtype, cfg_kw, expected",
+    [
+        (1, torch.bfloat16, {}, True),
+        (8, torch.bfloat16, {}, True),
+        (9, torch.bfloat16, {}, False),
+        (1, torch.float16, {}, False),
+        (1, torch.bfloat16, {"activation": "gelu"}, False),
+        (1, torch.bfloat16, {"apply_router_weight_on_input": True}, False),
+        (1, torch.bfloat16, {"routed_scaling_factor": 2.5}, False),
+        (1, torch.bfloat16, {"routed_scaling_factor": 1.0}, True),
+    ],
+)
+def test_moe_decode_fast_path_conditions(tokens, dtype, cfg_kw, expected):
+    from sglang_fl.dispatch.backends.vendor.amd.impl.fused_moe import _fast_path
+
+    obj, layer, out = _moe_inputs(tokens, dtype, **cfg_kw)
+    if dtype != torch.bfloat16:
+        layer.w13_weight = layer.w13_weight.to(dtype)
+    assert _fast_path(obj, layer, out) is expected
+
+
+def test_moe_decode_falls_back_with_ep_or_bias():
+    from sglang_fl.dispatch.backends.vendor.amd.impl.fused_moe import _fast_path
+
+    obj, layer, out = _moe_inputs()
+    layer.moe_ep_size = 2
+    assert _fast_path(obj, layer, out) is False
+    obj, layer, out = _moe_inputs()
+    layer.w13_weight_bias = torch.zeros(1)
+    assert _fast_path(obj, layer, out) is False
+
+
+def test_moe_decode_output_goes_through_the_standard_combine(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd.impl.fused_moe import fused_moe_radeon
+
+    moe = types.ModuleType("radeon_ops.backends.hip.native.moe")
+    moe.run_moe_decode_gemv = lambda h, w1, w2, ids, wts: h + 1
+    for name in ("radeon_ops", "radeon_ops.backends", "radeon_ops.backends.hip",
+                 "radeon_ops.backends.hip.native"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "radeon_ops.backends.hip.native.moe", moe)
+    obj, layer, out = _moe_inputs()
+    result = fused_moe_radeon(obj, layer, out)
+    assert torch.equal(result.hidden_states, torch.ones(1, 4, dtype=torch.bfloat16))

@@ -1,0 +1,60 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Optional hand-written HIP kernels from radeon_ops (amd_radeon_kernels) for the
+# AMD backend. Everything here is import-guarded: without radeon_ops, or with the
+# feature switched off, callers fall back to the existing implementations.
+#
+#   SGLANG_FL_AMD_RADEON_OPS   unset / 1 / all   every feature below
+#                              0 / off / ""      none
+#                              norm,moe_decode,topk   a comma list
+#
+#   norm        GemmaRMSNorm (Qwen3.5/3.6) as one fused kernel instead of the
+#               PyTorch pow/mean/rsqrt/mul chain
+#   moe_decode  fused MoE decode GEMV (gate_up + SiLU + down + weighted sum) for
+#               small batches, replacing moe_align_block_size + two Triton
+#               fused_moe kernels + the top-k reduce
+#   topk        fused softmax + top-k + renormalize router
+
+from __future__ import annotations
+
+import functools
+import os
+
+FEATURES = ("norm", "moe_decode", "topk")
+
+
+def _enabled_features() -> frozenset:
+    raw = os.environ.get("SGLANG_FL_AMD_RADEON_OPS", "1").strip().lower()
+    if raw in ("", "0", "off", "false", "no", "none"):
+        return frozenset()
+    if raw in ("1", "on", "true", "yes", "all"):
+        return frozenset(FEATURES)
+    return frozenset(f.strip() for f in raw.split(",") if f.strip()) & frozenset(FEATURES)
+
+
+@functools.lru_cache(maxsize=1)
+def _native_ok() -> bool:
+    try:
+        import radeon_ops  # noqa: F401
+        from radeon_ops.backends.hip.native.gdn import gdn_available
+
+        return bool(gdn_available())
+    except Exception:
+        return False
+
+
+def feature_enabled(name: str) -> bool:
+    """True when radeon_ops with its native HIP library is installed and `name` is switched on."""
+    return name in _enabled_features() and _native_ok()
