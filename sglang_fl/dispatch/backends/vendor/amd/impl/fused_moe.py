@@ -24,10 +24,18 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 # Largest batch for the GEMV kernels; above it the grouped-GEMM Triton path wins.
-MAX_DECODE_TOKENS = 8
+# The GEMV reads one expert per (token, slot), so its time grows linearly with the
+# token count while the Triton path reads each selected expert once.
+# SGLANG_FL_AMD_MOE_DECODE_MAX_TOKENS overrides it (for tuning). 12 is from
+# Qwen3.6-35B-A3B at TP=4 (E=256, top-8, 128 intermediate per rank): in a layer
+# micro-benchmark the GEMV beats Triton up to 16 tokens, end to end it is 3.5%
+# faster at 12 concurrent requests and 3.5% slower at 16.
+MAX_DECODE_TOKENS = int(os.environ.get("SGLANG_FL_AMD_MOE_DECODE_MAX_TOKENS", "12"))
 
 
 def _fast_path(obj, layer, dispatch_output) -> bool:

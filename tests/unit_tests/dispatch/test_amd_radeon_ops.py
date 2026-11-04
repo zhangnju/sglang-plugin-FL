@@ -230,6 +230,15 @@ def test_topk_falls_back_for_padded_tokens(monkeypatch):
 # ---------------------------------------------------------------- MoE decode
 
 
+def _max_tokens():
+    from sglang_fl.dispatch.backends.vendor.amd.impl.fused_moe import MAX_DECODE_TOKENS
+
+    return MAX_DECODE_TOKENS
+
+
+MAX_TOKENS = _max_tokens()
+
+
 def _moe_inputs(tokens=1, dtype=torch.bfloat16, **cfg_kw):
     cfg = dict(
         activation="silu",
@@ -255,8 +264,8 @@ def _moe_inputs(tokens=1, dtype=torch.bfloat16, **cfg_kw):
     "tokens, dtype, cfg_kw, expected",
     [
         (1, torch.bfloat16, {}, True),
-        (8, torch.bfloat16, {}, True),
-        (9, torch.bfloat16, {}, False),
+        (MAX_TOKENS, torch.bfloat16, {}, True),
+        (MAX_TOKENS + 1, torch.bfloat16, {}, False),
         (1, torch.float16, {}, False),
         (1, torch.bfloat16, {"activation": "gelu"}, False),
         (1, torch.bfloat16, {"apply_router_weight_on_input": True}, False),
