@@ -189,3 +189,89 @@ def test_silu_and_mul_splits_gate_and_up(amd_patch, monkeypatch):
 
     wrapped(x, out, expert_ids=None)
     original.assert_called_once()
+
+
+# ------------------------------------------------ packaged MoE kernel configs
+
+
+@pytest.fixture
+def fake_moe_config_module(monkeypatch, tmp_path):
+    """A stand-in for sglang's fused_moe_triton_config with a tuned file in tmp_path."""
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    module = types.ModuleType("fake_fused_moe_triton_config")
+    module.triton = SimpleNamespace(__version__="3.6.0")
+    module.get_config_file_name = lambda E, N, dtype, block, pcq, down_moe=False: (
+        f"E={E},N={N},device_name=AMD_Radeon_Graphics{'_down' if down_moe else ''}.json"
+    )
+    calls = []
+
+    def original(E, N, dtype, block_n=0, block_k=0, per_channel_quant=False, down_moe=False):
+        calls.append((E, N, down_moe))
+        return None
+
+    original.__module__ = module.__name__
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cfg_dir = tmp_path / "triton_3_6_0"
+    cfg_dir.mkdir()
+    (cfg_dir / "E=256,N=128,device_name=AMD_Radeon_Graphics.json").write_text(
+        '{"16": {"BLOCK_SIZE_M": 16}, "4096": {"BLOCK_SIZE_M": 64}}'
+    )
+    monkeypatch.setattr(amd_patch, "_MOE_CONFIG_DIR", tmp_path)
+    monkeypatch.delenv("SGLANG_MOE_CONFIG_DIR", raising=False)
+    return amd_patch, original, calls
+
+
+def _on_arch(arch):
+    return patch(
+        "torch.cuda.get_device_properties", return_value=SimpleNamespace(gcnArchName=arch)
+    ), patch("torch.cuda.current_device", return_value=0)
+
+
+def test_packaged_moe_config_used_on_gfx1201(fake_moe_config_module):
+    amd_patch, original, calls = fake_moe_config_module
+    wrapped = amd_patch._wrap_get_moe_configs(original)
+    props, dev = _on_arch("gfx1201")
+    with props, dev:
+        assert wrapped(256, 128, None, 0, 0) == {
+            16: {"BLOCK_SIZE_M": 16},
+            4096: {"BLOCK_SIZE_M": 64},
+        }
+        # no file for other shapes or for the down projection: sglang's own lookup runs
+        assert wrapped(128, 128, None, 0, 0) is None
+        assert wrapped(256, 128, None, 0, 0, False, True) is None
+    assert calls == [(128, 128, False), (256, 128, True)]
+
+
+@pytest.mark.parametrize("arch", ["gfx1100", "gfx942:sramecc+:xnack-"])
+def test_packaged_moe_config_skipped_on_other_archs(fake_moe_config_module, arch):
+    amd_patch, original, calls = fake_moe_config_module
+    wrapped = amd_patch._wrap_get_moe_configs(original)
+    props, dev = _on_arch(arch)
+    with props, dev:
+        assert wrapped(256, 128, None, 0, 0) is None
+    assert calls == [(256, 128, False)]
+
+
+def test_packaged_moe_config_yields_to_user_dir(fake_moe_config_module, monkeypatch):
+    amd_patch, original, calls = fake_moe_config_module
+    monkeypatch.setenv("SGLANG_MOE_CONFIG_DIR", "/somewhere/else")
+    wrapped = amd_patch._wrap_get_moe_configs(original)
+    props, dev = _on_arch("gfx1201")
+    with props, dev:
+        assert wrapped(256, 128, None, 0, 0) is None
+    assert calls == [(256, 128, False)]
+
+
+def test_packaged_moe_config_file_is_valid_and_shipped():
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    path = (
+        amd_patch._MOE_CONFIG_DIR
+        / "triton_3_6_0"
+        / "E=256,N=128,device_name=AMD_Radeon_Graphics.json"
+    )
+    configs = {int(k): v for k, v in __import__("json").loads(path.read_text()).items()}
+    assert sorted(configs) == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+    for cfg in configs.values():
+        assert {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M"} <= set(cfg)

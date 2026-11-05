@@ -20,9 +20,13 @@ other AMD GPUs (e.g. Radeon gfx1201) these calls are routed to FlagGems' Triton
 kernels instead. The arch is checked on first call, when the device is known.
 """
 
+import functools
 import importlib
+import json
 import logging
+import os
 import threading
+from pathlib import Path
 
 import torch
 
@@ -106,10 +110,52 @@ def _wrap_gelu_and_mul(original):
     return gelu_and_mul
 
 
+# Tuned Triton fused-MoE configs shipped with the plugin. sglang has none for Radeon
+# GPUs and falls back on a generic default; this one was tuned on R9700 (gfx1201) for
+# Qwen3.6-35B-A3B at TP=4 (E=256, N=128), 10 to 35% faster per MoE layer for 16 to 8192
+# tokens. A directory set through SGLANG_MOE_CONFIG_DIR takes precedence.
+_MOE_CONFIG_ARCHS = ("gfx1201",)
+_MOE_CONFIG_DIR = Path(__file__).resolve().parent / "moe_configs" / "configs"
+
+
+def _packaged_moe_config(module, args):
+    if os.environ.get("SGLANG_MOE_CONFIG_DIR"):
+        return None
+    arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+    if arch.split(":")[0] not in _MOE_CONFIG_ARCHS:
+        return None
+    E, N, dtype, block_n, block_k, per_channel_quant, down_moe = args
+    name = module.get_config_file_name(
+        E, N, dtype, [block_n, block_k], per_channel_quant, down_moe=down_moe
+    )
+    version = module.triton.__version__.replace(".", "_")
+    path = _MOE_CONFIG_DIR / f"triton_{version}" / name
+    if not path.is_file():
+        return None
+    logger.info("Using the packaged MoE kernel config %s", path)
+    with open(path) as f:
+        return {int(key): val for key, val in json.load(f).items()}
+
+
+def _wrap_get_moe_configs(original):
+    module = importlib.import_module(original.__module__)
+
+    @functools.lru_cache
+    def get_moe_configs(
+        E, N, dtype, block_n=0, block_k=0, per_channel_quant=False, down_moe=False
+    ):
+        args = (E, N, dtype, block_n, block_k, per_channel_quant, down_moe)
+        found = _packaged_moe_config(module, args)
+        return found if found is not None else original(*args)
+
+    return get_moe_configs
+
+
 _PATCHES = (
     ("moe_align_block_size", "sgl_moe_align_block_size", _wrap_moe_align_block_size),
     ("fused_moe", "silu_and_mul", _wrap_silu_and_mul),
     ("fused_moe", "gelu_and_mul", _wrap_gelu_and_mul),
+    ("fused_moe_triton_config", "get_moe_configs", _wrap_get_moe_configs),
 )
 
 
