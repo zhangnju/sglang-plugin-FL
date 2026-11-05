@@ -112,9 +112,63 @@ _PATCHES = (
 )
 
 
+# Linear layers with a few rows (decode): radeon_ops' thin GEMM kernels. For one or
+# two rows they were faster than hipBLASLt for every shape of Qwen3.6-35B-A3B at
+# TP=4 (10 shapes, K 128 to 2048, N 1 to 62080; up to 6x for the small N ones);
+# for 3 to 8 rows only for N up to 2560 (ties or small gains above that).
+_THIN_MAX_ROWS = 8
+_THIN_FEW_ROWS = 2
+_THIN_MAX_N_MANY_ROWS = 2560
+
+
+def _use_thin_gemm(x, weight, bias) -> bool:
+    if bias is not None or x.dim() != 2 or weight.dim() != 2:
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return False
+    rows, k = x.shape
+    n = weight.shape[0]
+    if not 1 <= rows <= _THIN_MAX_ROWS or k % 8 != 0 or weight.shape[1] != k:
+        return False
+    if rows > _THIN_FEW_ROWS and n > _THIN_MAX_N_MANY_ROWS:
+        return False
+    return x.is_contiguous() and weight.is_contiguous()
+
+
+def _wrap_linear_apply(original):
+    def apply(self, layer, x, bias=None):
+        weight = layer.weight
+        if _use_thin_gemm(x, weight, bias):
+            from . import radeon
+
+            if radeon.feature_enabled("small_gemm"):
+                import radeon_ops.flaggems as fg
+
+                thin = fg.tiny_k_gemm if x.shape[1] <= 256 else fg.tiny_n_gemm
+                return thin(x, weight, x.dtype)
+        return original(self, layer, x, bias)
+
+    return apply
+
+
+def _patch_linear() -> None:
+    try:
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    except ImportError as e:
+        logger.warning("AMD thin-GEMM patch: UnquantizedLinearMethod not found (%s)", e)
+        return
+    original = UnquantizedLinearMethod.apply
+    if getattr(original, "_flagos_amd_patched", False) is True:
+        return
+    wrapped = _wrap_linear_apply(original)
+    wrapped._flagos_amd_patched = True
+    UnquantizedLinearMethod.apply = wrapped
+
+
 def patch() -> None:
     if torch.version.hip is None:
         return
+    _patch_linear()
     # import_module, not "import a.b.c as m": the triton_utils package re-exports
     # functions with the same names as these submodules.
     pkg = "sglang.srt.layers.moe.moe_runner.triton_utils"

@@ -75,6 +75,15 @@ def _import_flagcx_wrapper():
     )
 
 
+def _inplace_all_reduce_enabled() -> bool:
+    """SGLANG_FL_FLAGCX_INPLACE_ALLREDUCE: 1 / 0 / auto (default: on for ROCm, where
+    FlagCX's homogeneous path is RCCL)."""
+    mode = os.environ.get("SGLANG_FL_FLAGCX_INPLACE_ALLREDUCE", "auto").strip().lower()
+    if mode == "auto":
+        return torch.version.hip is not None
+    return mode in ("1", "true", "on", "yes")
+
+
 class FlagCXCommunicator:
     """OOT communicator using FlagCX as the communication backend.
 
@@ -166,6 +175,8 @@ class FlagCXCommunicator:
             self._sync_current_stream()
             del warmup_data
 
+        self._inplace_all_reduce = _inplace_all_reduce_enabled()
+
         self.available = True
         self.disabled = False
         logger.info(
@@ -240,6 +251,21 @@ class FlagCXCommunicator:
         assert input_.device == self.device, (
             f"FlagCX communicator on {self.device}, but tensor on {input_.device}"
         )
+        if self._inplace_all_reduce and input_.is_contiguous():
+            # Reduce straight into the input: no output allocation and no copy-back
+            # kernel (one extra tiny kernel per all-reduce, ~120 of ~2000 kernels in a
+            # decode step). In-place is part of NCCL/RCCL's contract.
+            buf = self._buffer_type(input_.data_ptr())
+            self.flagcx.flagcxAllReduce(
+                buf,
+                buf,
+                input_.numel(),
+                self._dtype_enum.from_torch(input_.dtype),
+                self._redop_enum.from_torch(torch.distributed.ReduceOp.SUM),
+                self.comm,
+                self._get_stream(),
+            )
+            return input_
         out = self._flagcx_all_reduce(input_)
         # Copy result back to input (in-place semantics expected by SGLang)
         input_.copy_(out)

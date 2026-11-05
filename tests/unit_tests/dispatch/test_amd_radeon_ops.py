@@ -49,9 +49,9 @@ def radeon_installed(monkeypatch):
 @pytest.mark.parametrize(
     "value, expected",
     [
-        (None, {"norm", "moe_decode", "topk"}),
-        ("1", {"norm", "moe_decode", "topk"}),
-        ("all", {"norm", "moe_decode", "topk"}),
+        (None, {"norm", "moe_decode", "topk", "small_gemm"}),
+        ("1", {"norm", "moe_decode", "topk", "small_gemm"}),
+        ("all", {"norm", "moe_decode", "topk", "small_gemm"}),
         ("0", set()),
         ("off", set()),
         ("", set()),
@@ -305,3 +305,64 @@ def test_moe_decode_output_goes_through_the_standard_combine(monkeypatch):
     obj, layer, out = _moe_inputs()
     result = fused_moe_radeon(obj, layer, out)
     assert torch.equal(result.hidden_states, torch.ones(1, 4, dtype=torch.bfloat16))
+
+
+# ---------------------------------------------------------------- thin GEMM
+
+
+@pytest.mark.parametrize(
+    "rows, k, n, kw, expected",
+    [
+        (1, 2048, 256, {}, True),
+        (2, 2048, 62080, {}, True),
+        (3, 2048, 2560, {}, True),
+        (3, 2048, 3072, {}, False),  # more rows and a large N: hipBLASLt ties
+        (8, 1024, 2048, {}, True),
+        (9, 2048, 256, {}, False),
+        (1, 2050, 256, {}, False),  # K must be a multiple of 8
+        (1, 2048, 256, {"bias": True}, False),
+        (1, 2048, 256, {"dtype": torch.float16}, False),
+    ],
+)
+def test_thin_gemm_conditions(rows, k, n, kw, expected):
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _use_thin_gemm
+
+    dtype = kw.get("dtype", torch.bfloat16)
+    x = torch.zeros(rows, k, dtype=dtype)
+    weight = torch.zeros(n, k if k % 8 == 0 else k, dtype=dtype)
+    bias = torch.zeros(n) if kw.get("bias") else None
+    assert _use_thin_gemm(x, weight, bias) is expected
+
+
+def test_thin_gemm_rejects_non_contiguous_input():
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _use_thin_gemm
+
+    x = torch.zeros(4, 16, dtype=torch.bfloat16)[:, ::2]
+    assert _use_thin_gemm(x, torch.zeros(8, 8, dtype=torch.bfloat16), None) is False
+
+
+def test_linear_apply_wrapper_routes_by_feature(monkeypatch, radeon_installed):
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _wrap_linear_apply
+
+    calls = []
+    fg = types.ModuleType("radeon_ops.flaggems")
+    fg.tiny_k_gemm = lambda x, w, dt: calls.append("k") or x[:, : w.shape[0]]
+    fg.tiny_n_gemm = lambda x, w, dt: calls.append("n") or x[:, : w.shape[0]]
+    monkeypatch.setitem(sys.modules, "radeon_ops", types.ModuleType("radeon_ops"))
+    monkeypatch.setitem(sys.modules, "radeon_ops.flaggems", fg)
+    fallback = []
+    apply = _wrap_linear_apply(lambda self, layer, x, bias=None: fallback.append(1) or x)
+    layer = SimpleNamespace(weight=torch.zeros(8, 16, dtype=torch.bfloat16))
+    x = torch.zeros(1, 16, dtype=torch.bfloat16)
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "small_gemm")
+    apply(None, layer, x)
+    assert calls == ["k"] and not fallback  # K <= 256 uses the thin-K kernel
+
+    big_k = SimpleNamespace(weight=torch.zeros(8, 2048, dtype=torch.bfloat16))
+    apply(None, big_k, torch.zeros(1, 2048, dtype=torch.bfloat16))
+    assert calls == ["k", "n"]
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")  # feature off -> original
+    apply(None, layer, x)
+    assert fallback == [1] and calls == ["k", "n"]

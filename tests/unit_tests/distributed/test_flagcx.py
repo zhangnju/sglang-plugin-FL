@@ -130,3 +130,72 @@ def test_disabled_send_recv_broadcast_return_early() -> None:
     assert comm.broadcast(tensor, src=0) is None
     assert comm.send(tensor, dst=1) is None
     assert comm.recv(tensor, src=0) is None
+
+
+def _live_comm(inplace: bool):
+    from sglang_fl.distributed.device_communicators.flagcx import FlagCXCommunicator
+
+    comm = FlagCXCommunicator.__new__(FlagCXCommunicator)
+    comm.disabled = False
+    comm.device = torch.device("cpu")
+    comm.comm = object()
+    comm.flagcx = Mock()
+    comm._buffer_type = lambda ptr: ptr
+    comm._dtype_enum = Mock()
+    comm._redop_enum = Mock()
+    comm._stream_cache = {}
+    comm._get_stream = lambda: "stream"
+    comm._inplace_all_reduce = inplace
+    return comm
+
+
+def test_inplace_all_reduce_reduces_into_the_input() -> None:
+    comm = _live_comm(inplace=True)
+    x = torch.ones(8)
+
+    assert comm.all_reduce(x) is x
+
+    comm.flagcx.flagcxAllReduce.assert_called_once()
+    send, recv, count = comm.flagcx.flagcxAllReduce.call_args.args[:3]
+    assert send == recv == x.data_ptr() and count == 8
+
+
+def test_inplace_all_reduce_falls_back_for_strided_input() -> None:
+    comm = _live_comm(inplace=True)
+    x = torch.ones(4, 4)[:, ::2]  # not contiguous
+    comm._flagcx_all_reduce = Mock(return_value=torch.full_like(x, 3.0))
+
+    assert comm.all_reduce(x) is x
+    assert torch.equal(x, torch.full_like(x, 3.0))
+    comm.flagcx.flagcxAllReduce.assert_not_called()
+
+
+def test_out_of_place_all_reduce_copies_back() -> None:
+    comm = _live_comm(inplace=False)
+    x = torch.ones(8)
+    comm._flagcx_all_reduce = Mock(return_value=torch.full((8,), 4.0))
+
+    assert comm.all_reduce(x) is x
+    assert torch.equal(x, torch.full((8,), 4.0))
+
+
+@pytest.mark.parametrize(
+    "value, hip, expected",
+    [
+        (None, "7.2", True),
+        (None, None, False),
+        ("auto", "7.2", True),
+        ("1", None, True),
+        ("0", "7.2", False),
+        ("off", "7.2", False),
+    ],
+)
+def test_inplace_all_reduce_switch(monkeypatch, value, hip, expected) -> None:
+    from sglang_fl.distributed.device_communicators import flagcx
+
+    if value is None:
+        monkeypatch.delenv("SGLANG_FL_FLAGCX_INPLACE_ALLREDUCE", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_FL_FLAGCX_INPLACE_ALLREDUCE", value)
+    monkeypatch.setattr(torch.version, "hip", hip, raising=False)
+    assert flagcx._inplace_all_reduce_enabled() is expected
