@@ -370,80 +370,12 @@ def _patch_gdn_views() -> None:
         gdn.forward = wrapped
 
 
-# Prefill all-reduce overlap (tp_overlap.py): the second half of a Qwen3.5/3.6 decoder
-# layer is run in row chunks whose all-reduces overlap the compute of other chunks.
-def _wrap_layer_forward(original, attention: bool):
-    def forward(self, *args, **kwargs):
-        from . import tp_overlap
-
-        if tp_overlap.chunks_setting() < 2:
-            return original(self, *args, **kwargs)
-        if attention:
-            positions, hidden_states, residual, forward_batch = (list(args) + [None] * 4)[:4]
-            positions = kwargs.get("positions", positions)
-            hidden_states = kwargs.get("hidden_states", hidden_states)
-            residual = kwargs.get("residual", residual)
-            forward_batch = kwargs.get("forward_batch", forward_batch)
-        else:
-            hidden_states, residual = (list(args) + [None] * 2)[:2]
-            hidden_states = kwargs.get("hidden_states", hidden_states)
-            residual = kwargs.get("residual", residual)
-            forward_batch = kwargs.get("forward_batch")
-        chunks = (
-            tp_overlap.eligible(self, hidden_states, forward_batch)
-            if forward_batch is not None and hidden_states is not None and residual is not None
-            else 0
-        )
-        if not chunks:
-            return original(self, *args, **kwargs)
-
-        hidden_states, residual = (
-            self.layer_communicator.prepare_attn_and_capture_last_layer_outputs(
-                hidden_states,
-                residual,
-                forward_batch,
-                captured_last_layer_outputs=kwargs.get("captured_last_layer_outputs"),
-            )
-        )
-        if attention:
-            hidden_states = self.self_attention(
-                positions=positions, hidden_states=hidden_states, forward_batch=forward_batch
-            )
-        else:
-            hidden_states = self.linear_attn(hidden_states, forward_batch)
-        hidden_states, residual = tp_overlap.overlapped_mlp_half(
-            self, hidden_states, residual, forward_batch, chunks
-        )
-        return self.layer_communicator.postprocess_layer(hidden_states, residual, forward_batch)
-
-    return forward
-
-
-def _patch_tp_overlap() -> None:
-    try:
-        module = importlib.import_module("sglang.srt.models.qwen3_5")
-        targets = (
-            (module.Qwen3_5LinearDecoderLayer, False),
-            (module.Qwen3_5AttentionDecoderLayer, True),
-        )
-    except (ImportError, AttributeError) as e:
-        logger.warning("AMD TP overlap patch: qwen3_5 layers not found (%s)", e)
-        return
-    for cls, attention in targets:
-        if getattr(cls.forward, "_flagos_amd_patched", False) is True:
-            continue
-        wrapped = _wrap_layer_forward(cls.forward, attention)
-        wrapped._flagos_amd_patched = True
-        cls.forward = wrapped
-
-
 def patch() -> None:
     if torch.version.hip is None:
         return
     _patch_linear()
     _patch_moe_block()
     _patch_gdn_views()
-    _patch_tp_overlap()
     # import_module, not "import a.b.c as m": the triton_utils package re-exports
     # functions with the same names as these submodules.
     pkg = "sglang.srt.layers.moe.moe_runner.triton_utils"
