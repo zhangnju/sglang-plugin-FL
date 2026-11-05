@@ -165,10 +165,153 @@ def _patch_linear() -> None:
     UnquantizedLinearMethod.apply = wrapped
 
 
+# Qwen2/Qwen3.5 sparse MoE block. Its shared-expert gate is a plain torch.nn.Linear
+# (so it never reaches the thin-GEMM patch above), followed by sigmoid, a multiply
+# and, in forward(), an add: four kernels and about 34 us per layer in a decode
+# step. radeon_ops fuses all of it, and the router logits can be produced as fp32
+# for the fused top-k router without a cast kernel.
+_GATE_MAX_ROWS = 16
+
+
+def _fusable_moe_block(block, hidden_states) -> bool:
+    gate = getattr(block, "shared_expert_gate", None)
+    return (
+        getattr(block, "shared_expert", None) is not None
+        and gate is not None
+        and not getattr(block, "enable_shared_expert_fusion", False)
+        and hidden_states.dim() == 2
+        and hidden_states.dtype == torch.bfloat16
+        and gate.weight.dtype == torch.bfloat16
+        and gate.weight.shape[0] == 1
+        and getattr(gate, "bias", None) is None
+    )
+
+
+def _experts_run_out_of_place(block) -> bool:
+    """Make the routed experts write a new tensor instead of overwriting their input.
+
+    SGLang's Triton MoE runner defaults to inplace=True, i.e. the routed output lands in
+    the hidden_states buffer. The fused gate below reads hidden_states after the routed
+    experts have run, so it needs the input intact. Returns False if the runner config
+    cannot be reached (the caller then keeps the original forward)."""
+    quant_method = getattr(getattr(block, "experts", None), "quant_method", None)
+    config = getattr(getattr(quant_method, "runner", None), "config", None)
+    if config is None or not hasattr(config, "inplace"):
+        return False
+    config.inplace = False
+    return True
+
+
+def _wrap_moe_block_forward(original, module):
+    def forward(
+        self,
+        hidden_states,
+        forward_batch=None,
+        use_reduce_scatter=False,
+        should_allreduce_fusion=False,
+    ):
+        from . import radeon
+
+        if (
+            not radeon.feature_enabled("moe_gate")
+            or module.get_moe_a2a_backend().is_deepep()
+            or not _fusable_moe_block(self, hidden_states)
+            or not _experts_run_out_of_place(self)
+        ):
+            return original(
+                self, hidden_states, forward_batch, use_reduce_scatter, should_allreduce_fusion
+            )
+
+        import radeon_ops.flaggems as fg
+
+        num_tokens, hidden_dim = hidden_states.shape
+        hidden_states = hidden_states.view(-1, hidden_dim)
+        # Same structure as the original forward (including its dual-stream path),
+        # but the shared expert is left ungated and the gate is applied by the
+        # fused kernel together with the final add.
+        if self.alt_stream is not None and num_tokens > 0 and module.get_is_capture_mode():
+            current_stream = torch.cuda.current_stream()
+            self.alt_stream.wait_stream(current_stream)
+            shared_output = self.shared_expert(hidden_states.clone())
+            with torch.cuda.stream(self.alt_stream):
+                final_hidden_states = self._forward_router_experts(hidden_states)
+            current_stream.wait_stream(self.alt_stream)
+        else:
+            shared_output = self.shared_expert(hidden_states)
+            final_hidden_states = self._forward_router_experts(hidden_states)
+        # The gate weight must be a 1-D vector (a [1, d] weight makes the HIP kernel
+        # read out of bounds); reshape is a view.
+        final_hidden_states = fg.fused_gate_sigmoid_mul_add(
+            hidden_states,
+            self.shared_expert_gate.weight.reshape(-1),
+            shared_output,
+            final_hidden_states,
+        )
+        if self.tp_size > 1 and not module.should_skip_post_experts_all_reduce(
+            is_tp_path=True,
+            use_reduce_scatter=use_reduce_scatter,
+            should_allreduce_fusion=should_allreduce_fusion,
+        ):
+            final_hidden_states = module.tensor_model_parallel_all_reduce(final_hidden_states)
+        return final_hidden_states.view(num_tokens, hidden_dim)
+
+    return forward
+
+
+def _wrap_moe_block_router(original, module):
+    def _forward_router_experts(self, hidden_states):
+        from . import radeon
+
+        gate = getattr(self, "gate", None)
+        if (
+            not radeon.feature_enabled("moe_gate")
+            or getattr(self, "enable_shared_expert_fusion", False)
+            or gate is None
+            or hidden_states.dim() != 2
+            or not 1 <= hidden_states.shape[0] <= _GATE_MAX_ROWS
+            or hidden_states.dtype != torch.bfloat16
+            or gate.weight.dtype != torch.bfloat16
+            or getattr(gate, "bias", None) is not None
+            or hidden_states.shape[1] % 8 != 0
+            or not hidden_states.is_contiguous()
+            or not gate.weight.is_contiguous()
+        ):
+            return original(self, hidden_states)
+
+        import radeon_ops.flaggems as fg
+
+        # fp32 logits straight from the GEMM: the fused router would otherwise cast
+        router_logits = fg.tiny_n_gemm(hidden_states, gate.weight, torch.float32)
+        topk_output = self.topk(hidden_states, router_logits)
+        return self.experts(hidden_states, topk_output)
+
+    return _forward_router_experts
+
+
+def _patch_moe_block() -> None:
+    try:
+        module = importlib.import_module("sglang.srt.models.qwen2_moe")
+        block = module.Qwen2MoeSparseMoeBlock
+    except (ImportError, AttributeError) as e:
+        logger.warning("AMD MoE block patch: Qwen2MoeSparseMoeBlock not found (%s)", e)
+        return
+    for attr, wrap in (
+        ("forward", _wrap_moe_block_forward),
+        ("_forward_router_experts", _wrap_moe_block_router),
+    ):
+        original = getattr(block, attr)
+        if getattr(original, "_flagos_amd_patched", False) is True:
+            continue
+        wrapped = wrap(original, module)
+        wrapped._flagos_amd_patched = True
+        setattr(block, attr, wrapped)
+
+
 def patch() -> None:
     if torch.version.hip is None:
         return
     _patch_linear()
+    _patch_moe_block()
     # import_module, not "import a.b.c as m": the triton_utils package re-exports
     # functions with the same names as these submodules.
     pkg = "sglang.srt.layers.moe.moe_runner.triton_utils"

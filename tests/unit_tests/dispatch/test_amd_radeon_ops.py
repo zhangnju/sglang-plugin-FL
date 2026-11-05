@@ -49,9 +49,9 @@ def radeon_installed(monkeypatch):
 @pytest.mark.parametrize(
     "value, expected",
     [
-        (None, {"norm", "moe_decode", "topk", "small_gemm"}),
-        ("1", {"norm", "moe_decode", "topk", "small_gemm"}),
-        ("all", {"norm", "moe_decode", "topk", "small_gemm"}),
+        (None, set(radeon.FEATURES)),
+        ("1", set(radeon.FEATURES)),
+        ("all", set(radeon.FEATURES)),
         ("0", set()),
         ("off", set()),
         ("", set()),
@@ -366,3 +366,100 @@ def test_linear_apply_wrapper_routes_by_feature(monkeypatch, radeon_installed):
     monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")  # feature off -> original
     apply(None, layer, x)
     assert fallback == [1] and calls == ["k", "n"]
+
+
+# ---------------------------------------------------------------- MoE block (shared-expert gate)
+
+
+def _moe_block(**kw):
+    gate = SimpleNamespace(weight=torch.zeros(1, 16, dtype=torch.bfloat16), bias=None)
+    block = SimpleNamespace(
+        shared_expert=object(), shared_expert_gate=gate, enable_shared_expert_fusion=False
+    )
+    for k, v in kw.items():
+        setattr(block, k, v)
+    return block
+
+
+def test_moe_block_fusable_conditions():
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _fusable_moe_block
+
+    h = torch.zeros(2, 16, dtype=torch.bfloat16)
+    assert _fusable_moe_block(_moe_block(), h) is True
+    assert _fusable_moe_block(_moe_block(shared_expert=None), h) is False
+    assert _fusable_moe_block(_moe_block(shared_expert_gate=None), h) is False
+    assert _fusable_moe_block(_moe_block(enable_shared_expert_fusion=True), h) is False
+    assert _fusable_moe_block(_moe_block(), h.float()) is False
+
+
+def test_moe_block_forward_falls_back_when_the_feature_is_off(monkeypatch, radeon_installed):
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _wrap_moe_block_forward
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")
+    module = SimpleNamespace(get_moe_a2a_backend=lambda: SimpleNamespace(is_deepep=lambda: False))
+    calls = []
+    forward = _wrap_moe_block_forward(lambda self, h, *a: calls.append("original") or h, module)
+    out = forward(_moe_block(), torch.zeros(2, 16, dtype=torch.bfloat16))
+    assert calls == ["original"] and out.shape == (2, 16)
+
+
+def test_moe_block_forward_fuses_gate_sigmoid_mul_add(monkeypatch, radeon_installed):
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _wrap_moe_block_forward
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "moe_gate")
+    seen = {}
+    fg = types.ModuleType("radeon_ops.flaggems")
+    fg.fused_gate_sigmoid_mul_add = lambda h, w, shared, final: seen.update(w=w.shape) or final + shared
+    monkeypatch.setitem(sys.modules, "radeon_ops", types.ModuleType("radeon_ops"))
+    monkeypatch.setitem(sys.modules, "radeon_ops.flaggems", fg)
+    module = SimpleNamespace(
+        get_moe_a2a_backend=lambda: SimpleNamespace(is_deepep=lambda: False),
+        get_is_capture_mode=lambda: False,
+        should_skip_post_experts_all_reduce=lambda **k: False,
+        tensor_model_parallel_all_reduce=lambda x: x * 10,
+    )
+    runner_config = SimpleNamespace(inplace=True)
+    block = _moe_block(
+        experts=SimpleNamespace(quant_method=SimpleNamespace(runner=SimpleNamespace(config=runner_config))),
+        alt_stream=None,
+        tp_size=2,
+        shared_expert=lambda h: torch.ones_like(h),
+        _forward_router_experts=lambda h: torch.full_like(h, 2.0),
+    )
+    forward = _wrap_moe_block_forward(lambda *a, **k: None, module)
+    out = forward(block, torch.zeros(2, 16, dtype=torch.bfloat16))
+    assert seen["w"] == (16,)  # 1-D: a [1, d] weight makes the HIP kernel fault
+    assert runner_config.inplace is False  # the routed output must not overwrite hidden_states
+    assert torch.equal(out, torch.full((2, 16), 30.0, dtype=torch.bfloat16))  # (2 + 1) * 10
+
+
+def test_router_experts_uses_fp32_logits(monkeypatch, radeon_installed):
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _wrap_moe_block_router
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "moe_gate")
+    got = {}
+    fg = types.ModuleType("radeon_ops.flaggems")
+    fg.tiny_n_gemm = lambda x, w, dt: got.update(dt=dt) or torch.zeros(x.shape[0], w.shape[0], dtype=dt)
+    monkeypatch.setitem(sys.modules, "radeon_ops", types.ModuleType("radeon_ops"))
+    monkeypatch.setitem(sys.modules, "radeon_ops.flaggems", fg)
+    block = SimpleNamespace(
+        gate=SimpleNamespace(weight=torch.zeros(4, 16, dtype=torch.bfloat16), bias=None),
+        enable_shared_expert_fusion=False,
+        topk=lambda h, logits: logits,
+        experts=lambda h, topk_output: topk_output,
+    )
+    out = _wrap_moe_block_router(lambda self, h: "original", None)(block, torch.zeros(2, 16, dtype=torch.bfloat16))
+    assert got["dt"] == torch.float32 and out.dtype == torch.float32
+    big = torch.zeros(32, 16, dtype=torch.bfloat16)  # more rows than the GEMV handles
+    assert _wrap_moe_block_router(lambda self, h: "original", None)(block, big) == "original"
+
+
+def test_moe_block_keeps_the_original_forward_without_a_runner_config(monkeypatch, radeon_installed):
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _wrap_moe_block_forward
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "moe_gate")
+    module = SimpleNamespace(get_moe_a2a_backend=lambda: SimpleNamespace(is_deepep=lambda: False))
+    calls = []
+    forward = _wrap_moe_block_forward(lambda self, h, *a: calls.append(1) or h, module)
+    forward(_moe_block(experts=SimpleNamespace()), torch.zeros(2, 16, dtype=torch.bfloat16))
+    assert calls == [1]

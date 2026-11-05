@@ -18,7 +18,7 @@
 #
 #   SGLANG_FL_AMD_RADEON_OPS   unset / 1 / all   every feature below
 #                              0 / off / ""      none
-#                              norm,moe_decode,topk,small_gemm   a comma list
+#                              norm,moe_decode,topk,small_gemm,moe_gate   a comma list
 #
 #   norm        GemmaRMSNorm (Qwen3.5/3.6) as one fused kernel instead of the
 #               PyTorch pow/mean/rsqrt/mul chain
@@ -26,6 +26,10 @@
 #               small batches, replacing moe_align_block_size + two Triton
 #               fused_moe kernels + the top-k reduce
 #   topk        fused softmax + top-k + renormalize router
+#   moe_gate    Qwen2/3.5-MoE block: shared-expert gate + sigmoid + multiply + add as
+#               one kernel (its gate is a plain torch.nn.Linear that runs on hipBLASLt:
+#               21 us for a 2048 x 1 GEMV, then three more tiny kernels), and the
+#               router logits written as fp32 directly
 #   small_gemm  bf16 linear layers with 1 to 8 rows (decode) on radeon_ops' thin
 #               GEMM kernels instead of hipBLASLt, which needs 6 to 17 us for
 #               weights a GEMV reads in 2 to 5 us (router, shared expert, GDN
@@ -36,7 +40,7 @@ from __future__ import annotations
 import functools
 import os
 
-FEATURES = ("norm", "moe_decode", "topk", "small_gemm")
+FEATURES = ("norm", "moe_decode", "topk", "small_gemm", "moe_gate")
 
 
 def _enabled_features() -> frozenset:
