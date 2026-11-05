@@ -528,3 +528,96 @@ def test_gdn_forward_wrapper_marks_decode_and_resets():
         forward(None, torch.zeros(1), batch)
         assert amd_patch._gdn_decode.active is False  # reset after the call
     assert seen == [True, False]
+
+
+# ---------------------------------------------------------------- prefill all-reduce overlap
+
+
+def test_overlap_chunk_bounds_cover_the_rows_evenly():
+    from sglang_fl.dispatch.backends.vendor.amd.tp_overlap import chunk_bounds
+
+    assert list(chunk_bounds(10, 3)) == [(0, 4), (4, 7), (7, 10)]
+    assert list(chunk_bounds(8, 4)) == [(0, 2), (2, 4), (4, 6), (6, 8)]
+    for rows, chunks in ((1000, 2), (1025, 4), (4096, 3)):
+        bounds = list(chunk_bounds(rows, chunks))
+        assert bounds[0][0] == 0 and bounds[-1][1] == rows
+        assert all(a[1] == b[0] for a, b in zip(bounds, bounds[1:]))
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(None, 0), ("0", 0), ("off", 0), ("", 0), ("on", 2), ("2", 2), ("4", 4), ("junk", 0), ("-3", 0)],
+)
+def test_overlap_setting(monkeypatch, value, expected):
+    from sglang_fl.dispatch.backends.vendor.amd import tp_overlap
+
+    if value is None:
+        monkeypatch.delenv("SGLANG_FL_AMD_TP_OVERLAP", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_FL_AMD_TP_OVERLAP", value)
+    assert tp_overlap.chunks_setting() == expected
+
+
+def test_overlap_not_used_for_small_or_non_extend_batches(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd import tp_overlap
+
+    monkeypatch.setenv("SGLANG_FL_AMD_TP_OVERLAP", "2")
+    mode = SimpleNamespace(
+        is_extend=lambda: True, is_idle=lambda: False, is_target_verify=lambda: False,
+        is_draft_extend=lambda: False,
+    )
+    batch = SimpleNamespace(forward_mode=mode)
+    small = torch.zeros(512, 8)
+    assert tp_overlap.eligible(object(), small, batch) == 0  # below the 1024-row minimum
+    monkeypatch.setenv("SGLANG_FL_AMD_TP_OVERLAP_MIN_ROWS", "256")
+    decode = SimpleNamespace(forward_mode=SimpleNamespace(is_extend=lambda: False))
+    assert tp_overlap.eligible(object(), small, decode) == 0
+    monkeypatch.setenv("SGLANG_FL_AMD_TP_OVERLAP", "0")
+    assert tp_overlap.eligible(object(), torch.zeros(4096, 8), batch) == 0
+
+
+def _layer_forward_harness(monkeypatch, chunks, attention):
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+    from sglang_fl.dispatch.backends.vendor.amd import tp_overlap
+
+    monkeypatch.setenv("SGLANG_FL_AMD_TP_OVERLAP", "2")
+    calls = []
+    monkeypatch.setattr(tp_overlap, "eligible", lambda *a: chunks)
+    monkeypatch.setattr(
+        tp_overlap,
+        "overlapped_mlp_half",
+        lambda layer, h, r, fb, n: calls.append(("overlap", n)) or (h + 1, r + 1),
+    )
+    layer = SimpleNamespace(
+        layer_communicator=SimpleNamespace(
+            prepare_attn_and_capture_last_layer_outputs=lambda h, r, fb, captured_last_layer_outputs=None: (h, r),
+            postprocess_layer=lambda h, r, fb: (h, r),
+        ),
+        linear_attn=lambda h, fb: calls.append("gdn") or h,
+        self_attention=lambda positions, hidden_states, forward_batch: calls.append("attn") or hidden_states,
+    )
+    forward = amd_patch._wrap_layer_forward(
+        lambda self, *a, **k: calls.append("original") or ("orig", None), attention
+    )
+    return forward, layer, calls
+
+
+def test_layer_forward_uses_the_pipeline_when_eligible(monkeypatch):
+    for attention in (False, True):
+        forward, layer, calls = _layer_forward_harness(monkeypatch, 2, attention)
+        h, r = torch.zeros(4, 2), torch.zeros(4, 2)
+        kwargs = dict(hidden_states=h, residual=r, forward_batch=SimpleNamespace())
+        if attention:
+            kwargs["positions"] = torch.zeros(4)
+        out_h, out_r = forward(layer, **kwargs)
+        assert calls == ["attn" if attention else "gdn", ("overlap", 2)]
+        assert torch.equal(out_h, h + 1) and torch.equal(out_r, r + 1)
+
+
+def test_layer_forward_falls_back_when_not_eligible(monkeypatch):
+    forward, layer, calls = _layer_forward_harness(monkeypatch, 0, False)
+    out = forward(layer, torch.zeros(4, 2), torch.zeros(4, 2), forward_batch=SimpleNamespace())
+    assert calls == ["original"] and out == ("orig", None)
+    monkeypatch.setenv("SGLANG_FL_AMD_TP_OVERLAP", "0")
+    forward(layer, torch.zeros(4, 2), torch.zeros(4, 2), forward_batch=SimpleNamespace())
+    assert calls == ["original", "original"]
