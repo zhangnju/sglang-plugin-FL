@@ -111,8 +111,11 @@ class CommunicatorFL:
         if self._flagcx_comm and not self._flagcx_comm.disabled:
             out = self._flagcx_comm.all_reduce(input_)
             if out is not None:
-                # FlagCX all_reduce returns a new tensor; copy back for in-place semantics
-                input_.copy_(out)
+                # The out-of-place path returns a new tensor: copy back for in-place
+                # semantics. The in-place path returns the input itself (nothing to copy;
+                # copying a tensor onto itself would still launch a kernel).
+                if out is not input_:
+                    input_.copy_(out)
                 return input_
         # Fallback: torch.distributed
         dist.all_reduce(input_, group=self.device_group)

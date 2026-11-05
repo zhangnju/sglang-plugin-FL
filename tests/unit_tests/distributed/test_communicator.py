@@ -148,3 +148,20 @@ def test_send_recv_fallback_use_dist_global_ranks(monkeypatch) -> None:
 
     dist_send.assert_called_once_with(tensor, 11, "device-group")
     dist_recv.assert_called_once_with(tensor, 11, "device-group")
+
+def test_all_reduce_does_not_copy_when_flagcx_reduces_in_place(monkeypatch) -> None:
+    class _InPlace(_FakeFlagCX):
+        def all_reduce(self, tensor):
+            self.calls.append(("all_reduce", tuple(tensor.shape)))
+            tensor.add_(1)
+            return tensor
+
+    fake = _InPlace()
+    comm = _make_comm(flagcx=fake)
+    x = torch.zeros(3)
+    copies = []
+    monkeypatch.setattr(torch.Tensor, "copy_", lambda self, other: copies.append(1) or self)
+
+    assert comm.all_reduce(x) is x
+    assert torch.equal(x, torch.ones(3))
+    assert copies == []  # no self-copy kernel
