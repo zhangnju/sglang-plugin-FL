@@ -22,6 +22,7 @@ kernels instead. The arch is checked on first call, when the device is known.
 
 import importlib
 import logging
+import threading
 
 import torch
 
@@ -307,11 +308,74 @@ def _patch_moe_block() -> None:
         setattr(block, attr, wrapped)
 
 
+# Qwen3.5/3.6 Gated DeltaNet, decode. in_proj_qkvz is laid out contiguously as
+# q | k | v | z (and in_proj_ba as b | a), so SGLang's split kernel only copies
+# slices apart (about 6 us per layer with the launch gap, 30 layers per step).
+# The conv-update and packed-decode kernels take strides, so for decode batches
+# the slices are passed as views instead.
+_gdn_decode = threading.local()
+
+
+def _split_views(original):
+    def split(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v):
+        from . import radeon
+
+        rows = mixed_qkvz.shape[0]
+        qkv_dim = 2 * num_heads_qk * head_qk + num_heads_v * head_v
+        if (
+            not getattr(_gdn_decode, "active", False)
+            or not radeon.switch_enabled("gdn_views")
+            or not mixed_qkvz.is_contiguous()
+            or not mixed_ba.is_contiguous()
+            or mixed_qkvz.shape[1] != qkv_dim + num_heads_v * head_v
+            or mixed_ba.shape[1] != 2 * num_heads_v
+        ):
+            return original(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v)
+        return (
+            mixed_qkvz[:, :qkv_dim],
+            mixed_qkvz[:, qkv_dim:].view(rows, num_heads_v, head_v),
+            mixed_ba[:, :num_heads_v],
+            mixed_ba[:, num_heads_v:],
+        )
+
+    return split
+
+
+def _wrap_gdn_forward(original):
+    def forward(self, hidden_states, forward_batch):
+        _gdn_decode.active = forward_batch.forward_mode.is_decode()
+        try:
+            return original(self, hidden_states, forward_batch)
+        finally:
+            _gdn_decode.active = False
+
+    return forward
+
+
+def _patch_gdn_views() -> None:
+    try:
+        module = importlib.import_module("sglang.srt.models.qwen3_5")
+        gdn = module.Qwen3_5GatedDeltaNet
+        split = module.fused_qkvzba_split_reshape_cat_contiguous
+    except (ImportError, AttributeError) as e:
+        logger.warning("AMD GDN view patch: qwen3_5 not patched (%s)", e)
+        return
+    if getattr(split, "_flagos_amd_patched", False) is not True:
+        wrapped = _split_views(split)
+        wrapped._flagos_amd_patched = True
+        module.fused_qkvzba_split_reshape_cat_contiguous = wrapped
+    if getattr(gdn.forward, "_flagos_amd_patched", False) is not True:
+        wrapped = _wrap_gdn_forward(gdn.forward)
+        wrapped._flagos_amd_patched = True
+        gdn.forward = wrapped
+
+
 def patch() -> None:
     if torch.version.hip is None:
         return
     _patch_linear()
     _patch_moe_block()
+    _patch_gdn_views()
     # import_module, not "import a.b.c as m": the triton_utils package re-exports
     # functions with the same names as these submodules.
     pkg = "sglang.srt.layers.moe.moe_runner.triton_utils"

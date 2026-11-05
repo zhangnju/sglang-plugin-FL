@@ -463,3 +463,68 @@ def test_moe_block_keeps_the_original_forward_without_a_runner_config(monkeypatc
     forward = _wrap_moe_block_forward(lambda self, h, *a: calls.append(1) or h, module)
     forward(_moe_block(experts=SimpleNamespace()), torch.zeros(2, 16, dtype=torch.bfloat16))
     assert calls == [1]
+
+
+# ---------------------------------------------------------------- GDN decode views
+
+
+def _gdn_inputs(rows=3, nqk=2, nv=4, hqk=4, hv=4):
+    qkv_dim = 2 * nqk * hqk + nv * hv
+    qkvz = torch.arange(rows * (qkv_dim + nv * hv), dtype=torch.float32).view(rows, -1)
+    ba = torch.arange(rows * 2 * nv, dtype=torch.float32).view(rows, -1)
+    return qkvz, ba, (nqk, nv, hqk, hv), qkv_dim
+
+
+def test_gdn_split_returns_views_only_while_decoding(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "gdn_views")
+    qkvz, ba, dims, qkv_dim = _gdn_inputs()
+    nqk, nv, hqk, hv = dims
+    marker = object()
+    split = amd_patch._split_views(lambda *a: marker)
+
+    assert split(qkvz, ba, *dims) is marker  # not decoding: the original kernel
+    amd_patch._gdn_decode.active = True
+    try:
+        mixed_qkv, z, b, a = split(qkvz, ba, *dims)
+    finally:
+        amd_patch._gdn_decode.active = False
+    assert torch.equal(mixed_qkv, qkvz[:, :qkv_dim])
+    assert z.shape == (3, nv, hv) and torch.equal(z.reshape(3, -1), qkvz[:, qkv_dim:])
+    assert torch.equal(b, ba[:, :nv]) and torch.equal(a, ba[:, nv:])
+    assert mixed_qkv.data_ptr() == qkvz.data_ptr()  # views, no copy
+
+
+def test_gdn_split_falls_back_when_the_switch_is_off_or_layout_differs(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    marker = object()
+    split = amd_patch._split_views(lambda *a: marker)
+    qkvz, ba, dims, _ = _gdn_inputs()
+    amd_patch._gdn_decode.active = True
+    try:
+        monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")
+        assert split(qkvz, ba, *dims) is marker
+        monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "gdn_views")
+        assert split(qkvz[:, :-1], ba, *dims) is marker  # unexpected width
+        assert split(qkvz.t().contiguous().t(), ba, *dims) is marker  # not row-contiguous
+    finally:
+        amd_patch._gdn_decode.active = False
+
+
+def test_gdn_forward_wrapper_marks_decode_and_resets():
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    seen = []
+
+    def original(self, hidden_states, forward_batch):
+        seen.append(amd_patch._gdn_decode.active)
+        return hidden_states
+
+    forward = amd_patch._wrap_gdn_forward(original)
+    for decode in (True, False):
+        batch = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda d=decode: d))
+        forward(None, torch.zeros(1), batch)
+        assert amd_patch._gdn_decode.active is False  # reset after the call
+    assert seen == [True, False]
