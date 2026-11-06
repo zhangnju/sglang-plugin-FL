@@ -18,7 +18,7 @@
 #
 #   SGLANG_FL_AMD_RADEON_OPS   unset / 1 / all   every feature below
 #                              0 / off / ""      none
-#                              norm,moe_decode,topk,small_gemm,moe_gate,gdn_views   a comma list
+#                              norm,moe_decode,topk,small_gemm,moe_gate,gdn_views,moe_align   a comma list
 #
 #   norm        GemmaRMSNorm (Qwen3.5/3.6) as one fused kernel instead of the
 #               PyTorch pow/mean/rsqrt/mul chain
@@ -34,6 +34,10 @@
 #               contiguous q|k|v|z layout it only copies slices) and pass views of
 #               the projections to the conv / recurrent kernels, which take strides
 #               (needs no radeon_ops library, only the switch)
+#   moe_align   moe_align_block_size of the Triton fused MoE (13 to ~1000 tokens, above
+#               the GEMV path) as one single-block kernel: FlagGems' version is four
+#               Triton kernels plus two zero fills, about 50 us per MoE layer in a graph
+#               against 5 to 8 us
 #   small_gemm  bf16 linear layers with 1 to 8 rows (decode) on radeon_ops' thin
 #               GEMM kernels instead of hipBLASLt, which needs 6 to 17 us for
 #               weights a GEMV reads in 2 to 5 us (router, shared expert, GDN
@@ -44,7 +48,15 @@ from __future__ import annotations
 import functools
 import os
 
-FEATURES = ("norm", "moe_decode", "topk", "small_gemm", "moe_gate", "gdn_views")
+FEATURES = (
+    "norm",
+    "moe_decode",
+    "topk",
+    "small_gemm",
+    "moe_gate",
+    "gdn_views",
+    "moe_align",
+)
 
 
 def _enabled_features() -> frozenset:
@@ -75,3 +87,19 @@ def switch_enabled(name: str) -> bool:
 def feature_enabled(name: str) -> bool:
     """True when radeon_ops with its native HIP library is installed and `name` is switched on."""
     return name in _enabled_features() and _native_ok()
+
+
+def run_moe_align_into(
+    topk_ids, num_experts, block_size, sorted_token_ids, expert_ids, num_tokens_post_pad
+) -> None:
+    """radeon_ops' moe_align_block_size, writing into the caller's buffers.
+
+    Padding slots of `sorted_token_ids` hold `topk_ids.numel()`, as FlagGems leaves them.
+    """
+    from radeon_ops.backends.hip.native.moe import _MOE_ALIGN_BLOCK_SIZE, _ptr
+
+    _MOE_ALIGN_BLOCK_SIZE(
+        _ptr(topk_ids), int(topk_ids.numel()), int(num_experts), int(block_size),
+        _ptr(sorted_token_ids), _ptr(expert_ids), _ptr(num_tokens_post_pad),
+        int(sorted_token_ids.numel()), int(expert_ids.numel()), stream=topk_ids,
+    )

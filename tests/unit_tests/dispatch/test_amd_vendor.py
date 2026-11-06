@@ -275,3 +275,80 @@ def test_packaged_moe_config_file_is_valid_and_shipped():
     assert sorted(configs) == [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
     for cfg in configs.values():
         assert {"BLOCK_SIZE_M", "BLOCK_SIZE_N", "BLOCK_SIZE_K", "GROUP_SIZE_M"} <= set(cfg)
+
+
+# ------------------------------------------------ radeon_ops moe_align_block_size
+
+
+def _ids(numel=256, dtype=torch.int32):
+    return torch.zeros(numel // 8, 8, dtype=dtype)
+
+
+def _align_args(topk_ids, num_experts=257):
+    return (
+        topk_ids,
+        num_experts,
+        16,
+        torch.empty(1),
+        torch.empty(1),
+        torch.empty(1),
+    )
+
+
+@pytest.fixture
+def radeon_align(amd_patch, monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd import radeon
+
+    calls = []
+    monkeypatch.setattr(radeon, "feature_enabled", lambda name: name == "moe_align")
+    monkeypatch.setattr(radeon, "run_moe_align_into", lambda *a: calls.append(a))
+    return amd_patch, calls
+
+
+def test_radeon_align_runs_for_small_int32_batches(radeon_align):
+    amd_patch, calls = radeon_align
+    args = _align_args(_ids())
+    assert amd_patch._radeon_align(*args) is True
+    assert calls == [args]
+
+
+@pytest.mark.parametrize(
+    "ids, experts",
+    [
+        (_ids(dtype=torch.int64), 257),  # the kernel reads int32
+        (_ids(16 * 1024), 257),  # above the numel cut-off: FlagGems is as fast
+        (_ids(), 600),  # more experts than the kernel keeps in LDS
+        (torch.zeros(8, 16, dtype=torch.int32)[:, ::2], 257),  # not contiguous
+    ],
+)
+def test_radeon_align_declines_unsupported_inputs(radeon_align, ids, experts):
+    amd_patch, calls = radeon_align
+    assert amd_patch._radeon_align(*_align_args(ids, experts)) is False
+    assert calls == []
+
+
+def test_radeon_align_off_without_the_feature(amd_patch, monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd import radeon
+
+    monkeypatch.setattr(radeon, "feature_enabled", lambda name: False)
+    assert amd_patch._radeon_align(*_align_args(_ids())) is False
+
+
+def test_moe_align_wrapper_prefers_radeon_then_flaggems(radeon_align, monkeypatch):
+    amd_patch, calls = radeon_align
+    gems = MagicMock()
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.fused.moe_align_block_size",
+        SimpleNamespace(moe_align_block_size_triton=gems),
+    )
+    monkeypatch.setattr(amd_patch, "_use_flaggems", lambda device: True)
+    wrapped = amd_patch._wrap_moe_align_block_size(MagicMock())
+
+    wrapped(*_align_args(_ids()))
+    assert len(calls) == 1
+    gems.assert_not_called()
+
+    wrapped(*_align_args(_ids(16 * 1024)))  # out of range for radeon -> FlagGems
+    assert len(calls) == 1
+    gems.assert_called_once()

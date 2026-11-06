@@ -48,6 +48,37 @@ def _use_flaggems(device: torch.device) -> bool:
     return _use_flaggems_cache[index]
 
 
+# radeon_ops' single-block moe_align_block_size beats FlagGems' four Triton kernels
+# (plus two zero fills) up to about 1000 tokens (micro-benchmark on R9700, E=257: 5 to
+# 20 us against 50 to 56 us in a graph) and ties at 4096 tokens, which is the cut-off.
+_RADEON_ALIGN_MAX_NUMEL = int(
+    os.environ.get("SGLANG_FL_AMD_MOE_ALIGN_MAX_NUMEL", str(8 * 1024))
+)
+_RADEON_ALIGN_MAX_EXPERTS = 512
+
+
+def _radeon_align(
+    topk_ids, num_experts, block_size, sorted_token_ids, experts_ids, num_tokens_post_pad
+) -> bool:
+    """Run moe_align_block_size on radeon_ops; False when it does not apply."""
+    from . import radeon
+
+    if not radeon.feature_enabled("moe_align"):
+        return False
+    if (
+        topk_ids.dtype is not torch.int32
+        or not topk_ids.is_contiguous()
+        or not 0 < topk_ids.numel() <= _RADEON_ALIGN_MAX_NUMEL
+        or num_experts > _RADEON_ALIGN_MAX_EXPERTS
+    ):
+        return False
+    radeon.run_moe_align_into(
+        topk_ids, num_experts, block_size, sorted_token_ids, experts_ids,
+        num_tokens_post_pad,
+    )
+    return True
+
+
 def _wrap_moe_align_block_size(original):
     def moe_align_block_size(
         topk_ids,
@@ -70,6 +101,11 @@ def _wrap_moe_align_block_size(original):
                 cumsum_buffer,
                 pad_sorted_token_ids,
             )
+        if _radeon_align(
+            topk_ids, num_experts, block_size, sorted_token_ids, experts_ids,
+            num_tokens_post_pad,
+        ):
+            return
         from flag_gems.fused.moe_align_block_size import moe_align_block_size_triton
 
         # FlagGems always fills unused sorted_token_ids slots with topk_ids.numel().
