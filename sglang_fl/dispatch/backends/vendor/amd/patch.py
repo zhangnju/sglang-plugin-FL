@@ -121,10 +121,30 @@ def _wrap_moe_align_block_size(original):
     return moe_align_block_size
 
 
+# SiLU-and-mul of the routed experts: radeon_ops' kernel returns a new tensor, so it
+# costs a copy into `out`; that is 14 us of host time against 45 for FlagGems'
+# silu_and_mul_out, on the same GPU time, but one more graph node in a decode step, so
+# only for batches of this many rows or more (prefill).
+_RADEON_SILU_MIN_ROWS = 1024
+
+
 def _wrap_silu_and_mul(original):
     def silu_and_mul(input, out, **kwargs):
         if kwargs or not _use_flaggems(input.device):
             return original(input, out, **kwargs)
+        if (
+            input.shape[0] >= _RADEON_SILU_MIN_ROWS
+            and input.dtype in (torch.bfloat16, torch.float16)
+            and input.is_contiguous()
+            and input.shape[-1] % 2 == 0
+        ):
+            from . import radeon
+
+            if radeon.feature_enabled("silu"):
+                import radeon_ops.flaggems as fg
+
+                out.copy_(fg.silu_and_mul(input))
+                return out
         from flag_gems.fused.silu_and_mul import silu_and_mul_out
 
         d = input.shape[-1] // 2

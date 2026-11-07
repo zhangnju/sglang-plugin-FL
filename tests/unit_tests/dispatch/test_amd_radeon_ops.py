@@ -92,7 +92,7 @@ def test_radeon_ops_follow_the_feature_switch(monkeypatch):
     try:
         register_builtins(registry)
         impls = {i.op_name: i for i in registry.register_many.call_args.args[0]}
-        assert {"gemma_rms_norm", "topk"} <= set(impls)
+        assert {"gemma_rms_norm", "topk", "silu_and_mul"} <= set(impls)
 
         monkeypatch.setattr(radeon, "_native_ok", lambda: True)
         monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")
@@ -105,13 +105,13 @@ def test_radeon_ops_follow_the_feature_switch(monkeypatch):
         AmdBackend._available = None
 
 
-def test_amd_yaml_prefers_vendor_topk_and_gemma_norm():
+def test_amd_yaml_prefers_vendor_radeon_ops():
     import yaml
 
     from sglang_fl.dispatch.config import utils
 
     cfg = yaml.safe_load(utils.get_config_path("amd").read_text())
-    for op in ("topk", "gemma_rms_norm"):
+    for op in ("topk", "gemma_rms_norm", "silu_and_mul"):
         assert cfg["op_backends"][op][0] == "vendor"
         assert "reference" in cfg["op_backends"][op]
 
@@ -528,3 +528,71 @@ def test_gdn_forward_wrapper_marks_decode_and_resets():
         forward(None, torch.zeros(1), batch)
         assert amd_patch._gdn_decode.active is False  # reset after the call
     assert seen == [True, False]
+
+
+# --------------------------------------------- prefill: host-cheap radeon kernels
+
+
+def test_gemma_norm_residual_is_split_for_many_rows(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd.impl.gemma_rms_norm import (
+        gemma_rms_norm_radeon,
+    )
+
+    calls = _fake_radeon_ops(monkeypatch)
+    obj = _norm_obj()
+    x, r = torch.ones(256, 8), torch.full((256, 8), 2.0)
+    out, h = gemma_rms_norm_radeon(obj, x, r)
+    # prefill: torch add, then the HIP rmsnorm on the sum (no radeon_ops.add_rms_norm)
+    assert [c[0] for c in calls] == ["rms"]
+    assert torch.equal(h, x + r) and torch.equal(out, (x + r) * 2)
+
+    calls.clear()
+    gemma_rms_norm_radeon(obj, x[:4], r[:4])  # decode: the single fused kernel
+    assert [c[0] for c in calls] == ["add"]
+
+
+def _fake_fg(monkeypatch, **fns):
+    fg = types.ModuleType("radeon_ops.flaggems")
+    for name, fn in fns.items():
+        setattr(fg, name, fn)
+    monkeypatch.setitem(sys.modules, "radeon_ops", types.ModuleType("radeon_ops"))
+    monkeypatch.setitem(sys.modules, "radeon_ops.flaggems", fg)
+    monkeypatch.setattr(radeon, "feature_enabled", lambda name: True)
+    return fg
+
+
+def test_silu_and_mul_layer_uses_radeon(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd.impl.activation import (
+        silu_and_mul_radeon,
+    )
+
+    seen = []
+    _fake_fg(monkeypatch, silu_and_mul=lambda x: seen.append(x.shape) or x[..., : x.shape[-1] // 2])
+    x = torch.zeros(3, 8, dtype=torch.bfloat16)
+    assert silu_and_mul_radeon(None, x).shape == (3, 4)
+    assert seen == [(3, 8)]
+
+
+def test_moe_silu_and_mul_uses_radeon_only_for_many_rows(monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    seen = []
+
+    def fake(x):
+        seen.append(x.shape[0])
+        return x[..., :4] * 0 + 1
+
+    _fake_fg(monkeypatch, silu_and_mul=fake)
+    monkeypatch.setattr(amd_patch, "_use_flaggems", lambda device: True)
+    gems = types.ModuleType("flag_gems.fused.silu_and_mul")
+    gems.silu_and_mul_out = lambda a, b, out: out.fill_(7)
+    monkeypatch.setitem(sys.modules, "flag_gems.fused.silu_and_mul", gems)
+    wrapped = amd_patch._wrap_silu_and_mul(lambda *a, **k: None)
+
+    big, out = torch.zeros(2048, 8, dtype=torch.bfloat16), torch.zeros(2048, 4, dtype=torch.bfloat16)
+    wrapped(big, out)
+    assert seen == [2048] and bool((out == 1).all())
+
+    small, out2 = torch.zeros(16, 8, dtype=torch.bfloat16), torch.zeros(16, 4, dtype=torch.bfloat16)
+    wrapped(small, out2)
+    assert seen == [2048] and bool((out2 == 7).all())  # decode batch: FlagGems

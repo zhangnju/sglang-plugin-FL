@@ -80,6 +80,13 @@ class AmdBackend(Backend):
             expert_location_dispatch_info=expert_location_dispatch_info,
         )
 
+    # ==================== Activation ====================
+
+    def silu_and_mul(self, obj, x):
+        from .impl.activation import silu_and_mul_radeon
+
+        return silu_and_mul_radeon(obj, x)
+
     # ==================== Normalization ====================
 
     def gemma_rms_norm(self, obj, x, residual=None):

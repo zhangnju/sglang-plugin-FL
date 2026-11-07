@@ -68,6 +68,10 @@ def register_builtins(registry) -> None:
                 vendor="amd",
                 priority=BackendPriority.VENDOR,
             )
-            for op_name, feature in (("gemma_rms_norm", "norm"), ("topk", "topk"))
+            for op_name, feature in (
+                ("gemma_rms_norm", "norm"),
+                ("topk", "topk"),
+                ("silu_and_mul", "silu"),
+            )
         ]
     )

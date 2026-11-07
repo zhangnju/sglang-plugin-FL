@@ -18,10 +18,12 @@
 #
 #   SGLANG_FL_AMD_RADEON_OPS   unset / 1 / all   every feature below
 #                              0 / off / ""      none
-#                              norm,moe_decode,topk,small_gemm,moe_gate,gdn_views,moe_align   a comma list
+#                              norm,moe_decode,topk,small_gemm,moe_gate,gdn_views,moe_align,silu   a comma list
 #
 #   norm        GemmaRMSNorm (Qwen3.5/3.6) as one fused kernel instead of the
-#               PyTorch pow/mean/rsqrt/mul chain
+#               PyTorch pow/mean/rsqrt/mul chain; for many rows (prefill) the
+#               residual add is a torch add and the norm radeon_ops' HIP kernel,
+#               as its Triton add + norm costs three times the host time
 #   moe_decode  fused MoE decode GEMV (gate_up + SiLU + down + weighted sum) for
 #               small batches, replacing moe_align_block_size + two Triton
 #               fused_moe kernels + the top-k reduce
@@ -38,6 +40,10 @@
 #               the GEMV path) as one single-block kernel: FlagGems' version is four
 #               Triton kernels plus two zero fills, about 50 us per MoE layer in a graph
 #               against 5 to 8 us
+#   silu        SiLU-and-mul of the MLP layers and of the Triton fused-MoE runner on
+#               radeon_ops' HIP kernel; FlagGems' Triton launch costs 45 to 73 us of
+#               host time against 11 on the same results bit for bit, which matters
+#               in a prefill that is bound by how fast the host launches kernels
 #   small_gemm  bf16 linear layers with 1 to 8 rows (decode) on radeon_ops' thin
 #               GEMM kernels instead of hipBLASLt, which needs 6 to 17 us for
 #               weights a GEMV reads in 2 to 5 us (router, shared expert, GDN
@@ -56,6 +62,7 @@ FEATURES = (
     "moe_gate",
     "gdn_views",
     "moe_align",
+    "silu",
 )
 
 

@@ -22,9 +22,18 @@
 
 from __future__ import annotations
 
+import os
 from typing import Optional, Union
 
 import torch
+
+
+# From this many rows on (prefill) the residual add is done by torch and only the norm
+# by radeon_ops' HIP kernel: radeon_ops.add_rms_norm is a Triton kernel behind its
+# dispatcher, 43 us of host time against 14 for the two launches, and 33 us of GPU
+# time against 67 at 1024 x 2048 (44 against 51 at 4096 rows). Decode keeps the single
+# fused kernel, an extra launch costs a CUDA-graph step more than it saves there.
+_ADD_NORM_SPLIT_ROWS = int(os.environ.get("SGLANG_FL_AMD_ADD_NORM_SPLIT_ROWS", "128"))
 
 
 def _fused_weight(obj) -> torch.Tensor:
@@ -61,5 +70,8 @@ def gemma_rms_norm_radeon(
     r2 = residual.reshape(-1, shape[-1])
     if not r2.is_contiguous():
         r2 = r2.contiguous()
+    if x2.shape[0] >= _ADD_NORM_SPLIT_ROWS:
+        h = x2 + r2
+        return fg.fused_rmsnorm(h, weight, eps).reshape(shape), h.reshape(shape)
     out, h = radeon_ops.add_rms_norm(x2, r2, weight, eps)
     return out.reshape(shape), h.reshape(shape)
