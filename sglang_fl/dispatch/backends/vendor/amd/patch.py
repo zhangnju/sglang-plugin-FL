@@ -262,6 +262,44 @@ def _patch_weak_ref_tensor() -> None:
     module.weak_ref_tensor = wrapped
 
 
+# Each call of a torch.compiled function first runs its guards. The language model has
+# one tensor guard per parameter (about a thousand for Qwen3.6-35B-A3B), which cost 9.7 ms
+# of host time at the start of every prefill, on a path that is otherwise 90 ms. The
+# weights do not change after they are loaded, so guards on module attributes and
+# parameters are dropped; the guards on the inputs (shapes, dtypes) stay.
+class _TorchWithGuardFilter:
+    """`torch` as seen by sglang.srt.compilation.compile: only torch.compile differs."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def compile(self, *args, **kwargs):
+        options = dict(kwargs.pop("options", None) or {})
+        options.setdefault(
+            "guard_filter_fn", self._real.compiler.skip_guard_on_all_nn_modules_unsafe
+        )
+        return self._real.compile(*args, options=options, **kwargs)
+
+
+def _patch_piecewise_guards() -> None:
+    if os.environ.get("SGLANG_FL_AMD_PIECEWISE_CUDA_GRAPH", "").strip().lower() not in (
+        "1", "true", "yes", "on",
+    ):
+        return
+    try:
+        module = importlib.import_module("sglang.srt.compilation.compile")
+        if not hasattr(torch.compiler, "skip_guard_on_all_nn_modules_unsafe"):
+            return
+    except ImportError as e:
+        logger.warning("AMD piecewise guard filter: not installed (%s)", e)
+        return
+    if not isinstance(module.torch, _TorchWithGuardFilter):
+        module.torch = _TorchWithGuardFilter(module.torch)
+
+
 # Linear layers with a few rows (decode): radeon_ops' thin GEMM kernels. For one or
 # two rows they were faster than hipBLASLt for every shape of Qwen3.6-35B-A3B at
 # TP=4 (10 shapes, K 128 to 2048, N 1 to 62080; up to 6x for the small N ones);
@@ -531,6 +569,7 @@ def patch() -> None:
     _patch_moe_block()
     _patch_gdn_views()
     _patch_weak_ref_tensor()
+    _patch_piecewise_guards()
     # import_module, not "import a.b.c as m": the triton_utils package re-exports
     # functions with the same names as these submodules.
     pkg = "sglang.srt.layers.moe.moe_runner.triton_utils"

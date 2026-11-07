@@ -394,3 +394,41 @@ def test_weak_ref_tensor_falls_back_once_the_stub_raises(amd_patch):
     other = amd_patch._wrap_weak_ref_tensor(lambda tensor: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
         other(t)
+
+
+# ------------------------------------------------- piecewise graph guard filter
+
+
+def test_guard_filter_is_added_to_the_compile_call_and_leaves_the_rest(amd_patch):
+    seen = {}
+    real = SimpleNamespace(
+        compile=lambda *a, **k: seen.update(args=a, kwargs=k) or "compiled",
+        compiler=SimpleNamespace(skip_guard_on_all_nn_modules_unsafe="filter"),
+        nn="torch.nn",
+    )
+    proxy = amd_patch._TorchWithGuardFilter(real)
+
+    assert proxy.compile("fn", fullgraph=True, backend="b") == "compiled"
+    assert seen["args"] == ("fn",)
+    assert seen["kwargs"] == {"fullgraph": True, "backend": "b", "options": {"guard_filter_fn": "filter"}}
+    assert proxy.nn == "torch.nn"  # everything else is torch itself
+
+    proxy.compile("fn", options={"guard_filter_fn": "mine", "x": 1})
+    assert seen["kwargs"]["options"] == {"guard_filter_fn": "mine", "x": 1}  # a caller's choice wins
+
+
+def test_guard_filter_is_installed_only_when_the_switch_is_on(amd_patch, monkeypatch):
+    module = types.ModuleType("sglang.srt.compilation.compile")
+    module.torch = torch
+    monkeypatch.setitem(sys.modules, "sglang.srt.compilation.compile", module)
+
+    monkeypatch.delenv("SGLANG_FL_AMD_PIECEWISE_CUDA_GRAPH", raising=False)
+    amd_patch._patch_piecewise_guards()
+    assert module.torch is torch
+
+    monkeypatch.setenv("SGLANG_FL_AMD_PIECEWISE_CUDA_GRAPH", "1")
+    amd_patch._patch_piecewise_guards()
+    assert isinstance(module.torch, amd_patch._TorchWithGuardFilter)
+    first = module.torch
+    amd_patch._patch_piecewise_guards()
+    assert module.torch is first  # not wrapped twice

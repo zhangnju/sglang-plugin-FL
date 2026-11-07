@@ -175,6 +175,9 @@ What makes it work (all of it in the plugin, nothing in SGLang):
   `_all_reduce_in_place` sends that op to FlagCX.
 - `PlatformFL.get_piecewise_backend_cls()`, and a `weak_ref_tensor` for GPUs where the
   `sgl_kernel` stub has none.
+- A guard filter for the `torch.compile` call (guards on module attributes and parameters
+  are dropped, those on the inputs stay): the compiled model has about a thousand tensor
+  guards that were checked in every prefill, 2 to 10 ms of host time, now about 1 ms.
 
 Tested with Qwen3.6-35B-A3B and Qwen3.6-27B (the MoE router must be the plain softmax one).
 
