@@ -47,4 +47,8 @@ def gemma_rms_norm_bridge(
     elif post_residual_addition is not None and residual is None:
         residual = post_residual_addition
 
+    if torch.compiler.is_compiling():
+        from sglang_fl.dispatch.compile_ops import compiled_gemma_rms_norm
+
+        return compiled_gemma_rms_norm(self, x, residual)
     return call_op("gemma_rms_norm", self, x, residual)

@@ -120,6 +120,64 @@ Verified on 4x R9700 with FlagCX v0.13.0: both scripts finish with `All validati
 SGLang's tensor-parallel collectives go through FlagCX. Qwen3.6-27B needs `TP_SIZE=4` here because
 its bf16 weights do not fit on one 32 GB card.
 
+## Piecewise CUDA graph for prefill (experimental)
+
+On HIP, SGLang switches piecewise CUDA graphs off by itself. A prefill of Qwen3.6-35B-A3B
+launches about 1400 kernels and, for prompts up to about 1K tokens, takes as long as the
+host needs to launch them, not as long as the GPU needs to run them (the GPUs are busy
+about 35% of the time). Replaying the compute between attention layers as a graph removes
+that launch cost.
+
+```bash
+export SGLANG_FL_AMD_PIECEWISE_CUDA_GRAPH=1     # off by default
+```
+
+The switch makes the plugin enforce SGLang's piecewise graphs with the `eager` compiler
+(no inductor needed) and capture nine token sizes (64 to 2048). An explicit
+`--disable-piecewise-cuda-graph` wins, and so does `--piecewise-cuda-graph-tokens`.
+Capture adds about 25 s to the start-up and takes about 1.4 GB of memory, so leave that
+room when you set `--mem-fraction-static` (SGLang's default of about 40 sizes would need
+3.7 GB).
+
+Measured on 4x R9700, Qwen3.6-35B-A3B, TP=4, time to first token with the graphs on and
+off:
+
+| prompt | 1 request | 4 requests |
+|---:|---:|---:|
+| 256 tokens | 62 ms against 117 | 112 against 150 |
+| 1K tokens | 95 ms against 120 | 228 against 300 |
+| 4K tokens | 255 ms against 250 | 675 against 710 |
+
+Prompts above about 2K tokens are bound by the GPU, so they gain little. Decode does not
+change: the 1K/4K and 4K/1K throughput sweeps at 1 to 64 concurrent requests are within 1%
+of the sweeps without the graphs. In those sweeps (one cold request per concurrency) the
+mean time to first token of 1K prompts at concurrency 1, 2 and 4 drops from 183, 274 and
+369 ms to 122, 182 and 275 ms.
+
+Qwen3.6-27B starts and answers the same way, but its prefill is bound by the GPU from about
+1K tokens, so it only gains for short prompts: 256 tokens 119 ms against 168, and 1K 250 ms
+against 242 (3% slower), 4K unchanged.
+
+Requests with images run eagerly: SGLang switches the graphs off for multimodal models
+because the language model is then called with input embeddings, which the graphs were not
+captured for, so the plugin only lets text-only batches use them (a hook on the runner's
+`can_run`). Text requests that follow image requests still use the graphs.
+
+What makes it work (all of it in the plugin, nothing in SGLang):
+
+- `dispatch/compile_ops.py`: custom ops for `gemma_rms_norm`, `silu_and_mul` and `topk`
+  that run the normal dispatch inside the op. `torch.compile` cannot trace the dispatch
+  layer or radeon_ops' Python wrappers.
+- While compiling, the bridges use those ops (`mrotary_embedding` uses its native torch
+  forward), the radeon patches of the MoE block, the thin-GEMM linear layers and the
+  Gated DeltaNet step aside, and the all-reduce hook leaves `GroupCoordinator.all_reduce` to
+  SGLang, which records it as the graph-splitting `inplace_all_reduce` op. A new hook on
+  `_all_reduce_in_place` sends that op to FlagCX.
+- `PlatformFL.get_piecewise_backend_cls()`, and a `weak_ref_tensor` for GPUs where the
+  `sgl_kernel` stub has none.
+
+Tested with Qwen3.6-35B-A3B and Qwen3.6-27B (the MoE router must be the plain softmax one).
+
 ## Multi-node (TP x PP)
 
 The multi-node examples run unchanged. Each node runs the same script with a different `--role`; start

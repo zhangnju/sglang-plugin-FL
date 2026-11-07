@@ -150,6 +150,10 @@ def test_use_flaggems_by_arch(amd_patch, arch, expected):
 
 
 def test_moe_align_routes_by_arch(amd_patch, monkeypatch):
+    from sglang_fl.dispatch.backends.vendor.amd import radeon
+
+    # this one is about FlagGems against sgl_kernel; radeon_ops' kernel has its own tests
+    monkeypatch.setattr(radeon, "feature_enabled", lambda name: False)
     gems = MagicMock()
     monkeypatch.setitem(
         sys.modules,
@@ -352,3 +356,41 @@ def test_moe_align_wrapper_prefers_radeon_then_flaggems(radeon_align, monkeypatc
     wrapped(*_align_args(_ids(16 * 1024)))  # out of range for radeon -> FlagGems
     assert len(calls) == 1
     gems.assert_called_once()
+
+
+# ------------------------------------------------------------- weak_ref_tensor
+
+
+def test_weak_ref_tensor_shares_memory_without_owning_it(amd_patch):
+    t = torch.arange(12.0).view(3, 4)[:, 1:3]  # a view that does not start at its storage
+    w = amd_patch._weak_ref_tensor(t)
+    assert w.data_ptr() == t.data_ptr() and w.shape == t.shape and w.stride() == t.stride()
+    t.add_(100)
+    assert torch.equal(w, t)  # same memory
+    del w  # dropping the weak reference must leave the original intact
+    assert torch.equal(t, torch.arange(12.0).view(3, 4)[:, 1:3] + 100)
+
+
+def test_weak_ref_tensor_passes_non_tensors_through(amd_patch):
+    assert amd_patch._weak_ref_tensor(7) == 7  # symbolic shapes travel between pieces
+
+
+def test_weak_ref_tensor_falls_back_once_the_stub_raises(amd_patch):
+    calls = []
+
+    def stub(tensor):
+        calls.append(1)
+        raise RuntimeError("stub: sgl_kernel.weak_ref_tensor is unavailable on this GPU")
+
+    wrapped = amd_patch._wrap_weak_ref_tensor(stub)
+    t = torch.zeros(4)
+    assert wrapped(t).data_ptr() == t.data_ptr()
+    wrapped(t)
+    assert calls == [1]  # the stub is not asked again
+
+    real = amd_patch._wrap_weak_ref_tensor(lambda tensor: "native")
+    assert real(t) == "native"
+
+    other = amd_patch._wrap_weak_ref_tensor(lambda tensor: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        other(t)

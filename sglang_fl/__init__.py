@@ -516,9 +516,21 @@ def _setup_communicator_hooks():
     # ── all_reduce hook ──
 
     def _all_reduce_hook(original_fn, self, input_):
+        # While torch.compile traces the model (piecewise CUDA graphs), take SGLang's
+        # own path: it records the all-reduce as the `inplace_all_reduce` op, which
+        # splits the graph and runs eagerly, and that calls _all_reduce_in_place below.
+        if torch.compiler.is_compiling():
+            return original_fn(self, input_)
         comm = getattr(self, "fl_communicator", None)
         if comm is not None and not comm.disabled:
             return comm.all_reduce(input_)
+        return original_fn(self, input_)
+
+    def _all_reduce_in_place_hook(original_fn, self, input_):
+        comm = getattr(self, "fl_communicator", None)
+        if comm is not None and not comm.disabled:
+            comm.all_reduce(input_)
+            return
         return original_fn(self, input_)
 
     # ── reduce_scatter_tensor hook ──
@@ -662,8 +674,29 @@ def _setup_communicator_hooks():
 
     # ── Register all hooks ──
 
+    # ── piecewise CUDA graph runner hook ──
+
+    def _piecewise_can_run_hook(original_fn, self, forward_batch):
+        # SGLang switches piecewise graphs off for multimodal models itself, because
+        # a batch with images calls the language model with input embeddings, which
+        # the graphs were not captured for (Dynamo would recompile in the middle of a
+        # replay and fail). The plugin enforces the graphs for text, so such batches
+        # have to run eagerly instead.
+        if forward_batch.contains_mm_inputs():
+            return False
+        return original_fn(self, forward_batch)
+
+    HookRegistry.register(
+        "sglang.srt.model_executor.piecewise_cuda_graph_runner."
+        "PiecewiseCudaGraphRunner.can_run",
+        _piecewise_can_run_hook,
+        HookType.AROUND,
+    )
     HookRegistry.register(f"{_GC_TARGET}.__init__", _init_hook, HookType.AROUND)
     HookRegistry.register(f"{_GC_TARGET}.all_reduce", _all_reduce_hook, HookType.AROUND)
+    HookRegistry.register(
+        f"{_GC_TARGET}._all_reduce_in_place", _all_reduce_in_place_hook, HookType.AROUND
+    )
     HookRegistry.register(
         f"{_GC_TARGET}._reduce_scatter_tensor",
         _reduce_scatter_tensor_hook,

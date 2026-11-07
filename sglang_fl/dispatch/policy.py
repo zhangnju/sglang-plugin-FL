@@ -154,6 +154,9 @@ class PolicyManager:
             "sglang_fl_selection_policy",
             default=None,
         )
+        # Policy overrides in effect. While there are none, get_policy() does not read
+        # the ContextVar, which torch.compile (piecewise CUDA graphs) cannot trace.
+        self._active_contexts = 0
 
     @classmethod
     def get_instance(cls):
@@ -175,9 +178,10 @@ class PolicyManager:
 
     def get_policy(self) -> SelectionPolicy:
         """Get the current effective policy (context or global)."""
-        ctx_policy = self._policy_var.get()
-        if ctx_policy is not None:
-            return ctx_policy
+        if self._active_contexts:
+            ctx_policy = self._policy_var.get()
+            if ctx_policy is not None:
+                return ctx_policy
 
         if self._global_policy is None:
             with self._global_policy_lock:
@@ -374,6 +378,7 @@ class _PolicyContext:
     def __enter__(self) -> "_PolicyContext":
         policy_var = self._manager._get_policy_var()
         self._token = policy_var.set(self._policy)
+        self._manager._active_contexts += 1
         self._manager.bump_policy_epoch()
         return self
 
@@ -381,6 +386,7 @@ class _PolicyContext:
         if self._token is not None:
             policy_var = self._manager._get_policy_var()
             policy_var.reset(self._token)
+            self._manager._active_contexts -= 1
             self._manager.bump_policy_epoch()
 
 

@@ -47,4 +47,8 @@ def mrotary_embedding_bridge(
     if fused_set_kv_buffer_arg is not None:
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
+    if torch.compiler.is_compiling():
+        # plain torch ops, which torch.compile can trace (the dispatched implementation
+        # calls SGLang's Triton kernel through Python wrappers)
+        return self.forward_native(positions, query, key)
     return call_op("mrotary_embedding", self, positions, query, key)

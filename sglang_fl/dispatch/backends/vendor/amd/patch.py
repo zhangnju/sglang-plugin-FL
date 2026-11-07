@@ -215,6 +215,53 @@ _PATCHES = (
 )
 
 
+# Piecewise CUDA graphs keep each graph's outputs as weak references so the graph pool
+# can reuse their memory. sglang takes weak_ref_tensor from sgl_kernel, which is an
+# import-only stub on GPUs it does not support (e.g. gfx1201). A tensor over the same
+# memory that does not own it is what that kernel returns; PyTorch can build one.
+def _weak_ref_tensor(tensor):
+    if not isinstance(tensor, torch.Tensor):  # symbolic shapes travel between pieces too
+        return tensor
+    storage = tensor.untyped_storage()
+    nbytes = storage.nbytes() - (tensor.data_ptr() - storage.data_ptr())
+    owned_by_nobody = torch._C._construct_storage_from_data_pointer(
+        tensor.data_ptr(), tensor.device, nbytes
+    )
+    return torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+        owned_by_nobody, 0, tensor.shape, tensor.stride()
+    )
+
+
+def _wrap_weak_ref_tensor(original):
+    native = [True]
+
+    def weak_ref_tensor(tensor):
+        if native[0]:
+            try:
+                return original(tensor)
+            except RuntimeError as e:  # the import-only stub raises "... is unavailable"
+                if "unavailable" not in str(e):
+                    raise
+                native[0] = False
+        return _weak_ref_tensor(tensor)
+
+    return weak_ref_tensor
+
+
+def _patch_weak_ref_tensor() -> None:
+    try:
+        module = importlib.import_module("sglang.srt.compilation.weak_ref_tensor")
+        original = module.weak_ref_tensor
+    except (ImportError, AttributeError) as e:
+        logger.warning("AMD weak_ref_tensor patch: not patched (%s)", e)
+        return
+    if getattr(original, "_flagos_amd_patched", False) is True:
+        return
+    wrapped = _wrap_weak_ref_tensor(original)
+    wrapped._flagos_amd_patched = True
+    module.weak_ref_tensor = wrapped
+
+
 # Linear layers with a few rows (decode): radeon_ops' thin GEMM kernels. For one or
 # two rows they were faster than hipBLASLt for every shape of Qwen3.6-35B-A3B at
 # TP=4 (10 shapes, K 128 to 2048, N 1 to 62080; up to 6x for the small N ones);
@@ -241,7 +288,7 @@ def _use_thin_gemm(x, weight, bias) -> bool:
 def _wrap_linear_apply(original):
     def apply(self, layer, x, bias=None):
         weight = layer.weight
-        if _use_thin_gemm(x, weight, bias):
+        if not torch.compiler.is_compiling() and _use_thin_gemm(x, weight, bias):
             from . import radeon
 
             if radeon.feature_enabled("small_gemm"):
@@ -316,7 +363,8 @@ def _wrap_moe_block_forward(original, module):
         from . import radeon
 
         if (
-            not radeon.feature_enabled("moe_gate")
+            torch.compiler.is_compiling()
+            or not radeon.feature_enabled("moe_gate")
             or module.get_moe_a2a_backend().is_deepep()
             or not _fusable_moe_block(self, hidden_states)
             or not _experts_run_out_of_place(self)
@@ -367,7 +415,8 @@ def _wrap_moe_block_router(original, module):
 
         gate = getattr(self, "gate", None)
         if (
-            not radeon.feature_enabled("moe_gate")
+            torch.compiler.is_compiling()
+            or not radeon.feature_enabled("moe_gate")
             or getattr(self, "enable_shared_expert_fusion", False)
             or gate is None
             or hidden_states.dim() != 2
@@ -425,7 +474,8 @@ def _split_views(original):
         rows = mixed_qkvz.shape[0]
         qkv_dim = 2 * num_heads_qk * head_qk + num_heads_v * head_v
         if (
-            not getattr(_gdn_decode, "active", False)
+            torch.compiler.is_compiling()
+            or not getattr(_gdn_decode, "active", False)
             or not radeon.switch_enabled("gdn_views")
             or not mixed_qkvz.is_contiguous()
             or not mixed_ba.is_contiguous()
@@ -445,6 +495,8 @@ def _split_views(original):
 
 def _wrap_gdn_forward(original):
     def forward(self, hidden_states, forward_batch):
+        if torch.compiler.is_compiling():
+            return original(self, hidden_states, forward_batch)
         _gdn_decode.active = forward_batch.forward_mode.is_decode()
         try:
             return original(self, hidden_states, forward_batch)
@@ -478,6 +530,7 @@ def patch() -> None:
     _patch_linear()
     _patch_moe_block()
     _patch_gdn_views()
+    _patch_weak_ref_tensor()
     # import_module, not "import a.b.c as m": the triton_utils package re-exports
     # functions with the same names as these submodules.
     pkg = "sglang.srt.layers.moe.moe_runner.triton_utils"

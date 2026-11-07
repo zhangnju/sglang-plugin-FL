@@ -38,6 +38,14 @@ def topk_bridge(
     expert_location_dispatch_info=None,
 ):
     """SGLang TopK forward → dispatch call_op("topk", ...)."""
+    if (
+        torch.compiler.is_compiling()
+        and num_token_non_padded is None
+        and expert_location_dispatch_info is None
+    ):
+        from sglang_fl.dispatch.compile_ops import compiled_topk
+
+        return compiled_topk(self, hidden_states, router_logits)
     return call_op(
         "topk",
         self,

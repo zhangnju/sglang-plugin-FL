@@ -27,4 +27,8 @@ from sglang_fl.dispatch import call_op
 
 def silu_and_mul_bridge(self, x: torch.Tensor) -> torch.Tensor:
     """SGLang SiluAndMul forward → dispatch call_op("silu_and_mul", ...)."""
+    if torch.compiler.is_compiling():
+        from sglang_fl.dispatch.compile_ops import compiled_silu_and_mul
+
+        return compiled_silu_and_mul(x)
     return call_op("silu_and_mul", self, x)

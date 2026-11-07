@@ -71,6 +71,13 @@ _ATTN_BACKEND_MAP = {
 }
 
 
+_AMD_PIECEWISE_TOKENS = (64, 128, 256, 384, 512, 768, 1024, 1536, 2048)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 class PlatformFL(SRTPlatform):
     """FlagGems-based multi-chip platform for SGLang.
 
@@ -240,6 +247,18 @@ class PlatformFL(SRTPlatform):
 
         return CudaGraphRunner
 
+    def get_piecewise_backend_cls(self) -> type:
+        """Piecewise compilation backend (prefill CUDA graphs)."""
+        if self._device_type == "npu":
+            from sglang.srt.compilation.npu_piecewise_backend import (
+                NPUPiecewiseBackend,
+            )
+
+            return NPUPiecewiseBackend
+        from sglang.srt.compilation.cuda_piecewise_backend import CUDAPiecewiseBackend
+
+        return CUDAPiecewiseBackend
+
     def get_mha_kv_pool_cls(self) -> type:
         if self._device_type == "npu":
             from sglang.srt.hardware_backend.npu.memory_pool_npu import (
@@ -366,6 +385,20 @@ class PlatformFL(SRTPlatform):
             server_args.disable_cuda_graph = False
         if self._vendor_name == "nvidia":
             return
+        if self._vendor_name == "amd" and _env_flag("SGLANG_FL_AMD_PIECEWISE_CUDA_GRAPH"):
+            # SGLang turns piecewise CUDA graphs off on HIP; the plugin's compile-time
+            # ops make them work, so skip that automatic switch-off. An explicit
+            # --disable-piecewise-cuda-graph still wins.
+            if not server_args.disable_piecewise_cuda_graph:
+                server_args.enforce_piecewise_cuda_graph = True
+                server_args.piecewise_cuda_graph_compiler = "eager"
+                if getattr(server_args, "piecewise_cuda_graph_tokens", None) is None:
+                    # SGLang's default is about 40 sizes; every size costs memory
+                    # (3.7 GB against 1.4 GB for these on Qwen3.6-35B-A3B at TP=4) and
+                    # start-up time (52 s against 24 s). A request is padded up to the
+                    # next size, which hardly matters while a prefill is bound by how
+                    # fast the host launches kernels.
+                    server_args.piecewise_cuda_graph_tokens = list(_AMD_PIECEWISE_TOKENS)
         if self._device_type == "gcu":
             server_args.device = "gcu"
             server_args.attention_backend = "fa3"
