@@ -18,7 +18,7 @@
 #
 #   SGLANG_FL_AMD_RADEON_OPS   unset / 1 / all   every feature below
 #                              0 / off / ""      none
-#                              norm,moe_decode,topk,small_gemm,moe_gate,gdn_views,moe_align,silu   a comma list
+#                              norm,moe_decode,topk,small_gemm,moe_gate,gdn_views,moe_align,silu,mla_decode,mxfp4_moe   a comma list
 #
 #   norm        GemmaRMSNorm (Qwen3.5/3.6) as one fused kernel instead of the
 #               PyTorch pow/mean/rsqrt/mul chain; for many rows (prefill) the
@@ -44,6 +44,13 @@
 #               radeon_ops' HIP kernel; FlagGems' Triton launch costs 45 to 73 us of
 #               host time against 11 on the same results bit for bit, which matters
 #               in a prefill that is bound by how fast the host launches kernels
+#   mla_decode  MLA decode attention (DeepSeek-V2/V3 style absorbed latent cache, 512 + 64 wide rows, page
+#               size 1) of the Triton attention backend on radeon_ops' WMMA split-KV kernel, reading
+#               SGLang's CSR kv_indptr / kv_indices directly (graph safe: lengths come from device memory)
+#   mxfp4_moe   MXFP4 MoE experts (GPT-OSS) on radeon_ops' GPT-OSS kernels: registers an "mxfp4" quantization where SGLang
+#               has none (gfx1201 / gfx1100), see mxfp4_moe.py
+#   gptoss_router  GPT-OSS router linear + bias + top-k + renormalisation (8 launches in a decode step) as radeon_ops' fused
+#               router (2 launches), for up to 64 rows
 #   small_gemm  bf16 linear layers with 1 to 8 rows (decode) on radeon_ops' thin
 #               GEMM kernels instead of hipBLASLt, which needs 6 to 17 us for
 #               weights a GEMV reads in 2 to 5 us (router, shared expert, GDN
@@ -63,6 +70,9 @@ FEATURES = (
     "gdn_views",
     "moe_align",
     "silu",
+    "mla_decode",
+    "mxfp4_moe",
+    "gptoss_router",
 )
 
 

@@ -58,6 +58,7 @@ def radeon_installed(monkeypatch):
         ("norm,topk", {"norm", "topk"}),
         (" moe_decode ", {"moe_decode"}),
         ("norm,bogus", {"norm"}),
+        ("mla_decode", {"mla_decode"}),
     ],
 )
 def test_enabled_features(monkeypatch, value, expected):
@@ -316,7 +317,7 @@ def test_moe_decode_output_goes_through_the_standard_combine(monkeypatch):
         (1, 2048, 256, {}, True),
         (2, 2048, 62080, {}, True),
         (3, 2048, 2560, {}, True),
-        (3, 2048, 3072, {}, False),  # more rows and a large N: hipBLASLt ties
+        (3, 2048, 3072, {}, False),  # more rows and a large N: hipBLASLt ties (no GEMV entry point in this test)
         (8, 1024, 2048, {}, True),
         (9, 2048, 256, {}, False),
         (1, 2050, 256, {}, False),  # K must be a multiple of 8
@@ -332,6 +333,28 @@ def test_thin_gemm_conditions(rows, k, n, kw, expected):
     weight = torch.zeros(n, k if k % 8 == 0 else k, dtype=dtype)
     bias = torch.zeros(n) if kw.get("bias") else None
     assert _use_thin_gemm(x, weight, bias) is expected
+
+
+@pytest.mark.parametrize(
+    "rows, k, n, available, expected",
+    [
+        (1, 2880, 5120, True, True),  # GPT-OSS qkv_proj
+        (8, 2880, 5120, True, True),  # many rows, large N: hipBLASLt needs 130 us at 8 rows
+        (16, 2880, 5120, True, True),
+        (17, 2880, 5120, True, False),
+        (2, 4096, 2880, True, True),  # GPT-OSS o_proj
+        (3, 4096, 2880, True, False),  # more rows and N <= 4096: hipBLASLt is faster
+        (1, 2880, 5120, False, False),  # library without the bias entry point
+    ],
+)
+def test_thin_gemm_with_bias_conditions(monkeypatch, rows, k, n, available, expected):
+    from sglang_fl.dispatch.backends.vendor.amd import patch
+
+    monkeypatch.setattr(patch, "_thin_bias_available", lambda: available)
+    x = torch.zeros(rows, k, dtype=torch.bfloat16)
+    weight = torch.zeros(n, k, dtype=torch.bfloat16)
+    bias = torch.zeros(n, dtype=torch.bfloat16)
+    assert patch._use_thin_gemm(x, weight, bias) is expected
 
 
 def test_thin_gemm_rejects_non_contiguous_input():
@@ -596,3 +619,110 @@ def test_moe_silu_and_mul_uses_radeon_only_for_many_rows(monkeypatch):
     small, out2 = torch.zeros(16, 8, dtype=torch.bfloat16), torch.zeros(16, 4, dtype=torch.bfloat16)
     wrapped(small, out2)
     assert seen == [2048] and bool((out2 == 7).all())  # decode batch: FlagGems
+
+
+# ---------------------------------------------------------------- MLA decode attention (Triton backend call)
+
+
+def _mla_args(dtype=torch.bfloat16, q_dim=576, v_dim=512, kv_heads=1, logit_cap=0.0):
+    q = torch.zeros(2, 4, q_dim, dtype=dtype)
+    k_buffer = torch.zeros(8, kv_heads, q_dim, dtype=dtype)
+    v_buffer = k_buffer[..., :v_dim]
+    o = torch.zeros(2, 4, v_dim, dtype=dtype)
+    return q, k_buffer, v_buffer, o, logit_cap
+
+
+def test_mla_decode_eligibility():
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    ok = lambda *a, **k: amd_patch._mla_decode_eligible(*a, **k)  # noqa: E731
+    q, k, v, o, cap = _mla_args()
+    assert ok(q, k, v, o, cap, None, -1, (1.0, 1.0))
+    assert ok(q, k, v, o, cap, None, None, (None, None))
+    assert not ok(q, k, v, o, 30.0, None, -1, (1.0, 1.0))                      # logit capping
+    assert not ok(q, k, v, o, cap, torch.zeros(4), -1, (1.0, 1.0))             # attention sinks
+    assert not ok(q, k, v, o, cap, None, 128, (1.0, 1.0))                      # xai temperature
+    assert not ok(q, k, v, o, cap, None, -1, (0.5, 1.0))                       # quantised cache scales
+    q2, k2, v2, o2, cap2 = _mla_args(dtype=torch.float16)
+    assert not ok(q2, k2, v2, o2, cap2, None, -1, (1.0, 1.0))
+    q3, k3, v3, o3, cap3 = _mla_args(q_dim=192, v_dim=128, kv_heads=4)         # a plain MHA / GQA head
+    assert not ok(q3, k3, v3, o3, cap3, None, -1, (1.0, 1.0))
+
+
+def test_mla_decode_wrapper_routes_by_feature(monkeypatch, radeon_installed):
+    from sglang_fl.dispatch.backends.vendor.amd import patch as amd_patch
+
+    calls = []
+    fake_mla = types.ModuleType("radeon_ops.backends.hip.native.mla")
+    fake_mla.run_mla_decode_csr = lambda q, kb, ip, ii, scale, o, **kw: calls.append((scale, kw)) or o
+    monkeypatch.setitem(sys.modules, "radeon_ops.backends.hip.native.mla", fake_mla)
+    original = MagicMock(return_value="orig")
+    wrapped = amd_patch._wrap_decode_attention_fwd(original)
+    q, k, v, o, _ = _mla_args()
+    args = (q, k, v, o, "indptr", "indices", "logits", "lse", "nks", 16, 0.125, 1.0, 1.0)
+
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "mla_decode")
+    assert wrapped(*args, logit_cap=0.0, sinks=None, xai_temperature_len=-1) is None
+    assert calls and calls[0][0] == 0.125 and not original.called
+
+    original.reset_mock()
+    assert wrapped(*args, logit_cap=30.0, sinks=None, xai_temperature_len=-1) == "orig"   # not eligible: original kernel
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", "norm")
+    calls.clear()
+    assert wrapped(*args) == "orig" and not calls                                          # feature off: original kernel
+
+
+# ---------------------------------------------------------------- MXFP4 MoE layout (GPT-OSS)
+
+
+def test_mxfp4_layout_is_n_innermost():
+    from sglang_fl.dispatch.backends.vendor.amd.mxfp4_moe import to_radeon_layout
+
+    blocks = torch.arange(2 * 6 * 4, dtype=torch.uint8).view(2, 6, 4)   # [E, N, K // 2]
+    out = to_radeon_layout(blocks)
+    assert out.shape == (2, 4, 6) and out.is_contiguous()
+    assert torch.equal(out[1, 3, 5], blocks[1, 5, 3])
+
+
+@pytest.mark.parametrize("value, expected", [("mxfp4_moe", {"mxfp4_moe"}), ("norm,mxfp4_moe", {"norm", "mxfp4_moe"})])
+def test_mxfp4_feature_switch(monkeypatch, value, expected):
+    monkeypatch.setenv("SGLANG_FL_AMD_RADEON_OPS", value)
+    assert set(radeon._enabled_features()) == expected
+
+
+# ---------------------------------------------------------------- FlagGems RoPE
+
+
+def test_flagos_rotary_is_forced_out_of_place():
+    from sglang_fl.dispatch.backends.vendor.amd.patch import _wrap_flagos_rotary
+
+    seen = {}
+
+    def original(obj, query, key, cos, sin, position_ids, rotary_interleaved=False, inplace=True):
+        seen["inplace"] = inplace
+        seen["interleaved"] = rotary_interleaved
+        return query, key
+
+    wrapped = _wrap_flagos_rotary(original)
+    q = torch.zeros(1, 2, 4)
+    assert wrapped(None, q, q, q, q, torch.zeros(1), True, True) == (q, q)
+    assert seen == {"inplace": False, "interleaved": True}
+
+
+@pytest.mark.parametrize(
+    "rows, n, available, expected",
+    [
+        (3, 17408, True, True),  # 3 or 4 rows: the GEMV kernel for every N
+        (4, 5120, True, True),
+        (5, 17408, True, False),  # 5 to 8 rows keep the N <= 2560 rule
+        (5, 2048, True, True),
+        (4, 17408, False, False),  # library without thin_gemv
+    ],
+)
+def test_thin_gemv_rows_conditions(monkeypatch, rows, n, available, expected):
+    from sglang_fl.dispatch.backends.vendor.amd import patch
+
+    monkeypatch.setattr(patch, "_thin_gemv_available", lambda: available)
+    x = torch.zeros(rows, 5120, dtype=torch.bfloat16)
+    weight = torch.zeros(n, 5120, dtype=torch.bfloat16)
+    assert patch._use_thin_gemm(x, weight, None) is expected
