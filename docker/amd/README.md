@@ -10,6 +10,7 @@ inside the `rocm/pytorch:rocm7.2.4_ubuntu24.04_py3.12_pytorch_release_2.10.0` co
 | R9700 | Qwen3.6-27B | TP=2 (FlagCX) | `--mem-fraction-static 0.92` |
 | R9700 | Qwen3.6-35B-A3B-FP8 | TP=2 (FlagCX) | needs the FlagTree fix below |
 | R9700 | Qwen3.6-35B-A3B | TP=4 (FlagCX) | |
+| R9700 | DeepSeek-V2-Lite (MLA) | TP=4 (FlagCX) | `--attention-backend triton --trust-remote-code`, see "MLA models" |
 | R9700 x2 nodes | Qwen3.6-35B-A3B | TP=2 x PP=2 (FlagCX) | 2 GPUs per node, see "Multi-node" |
 | R9700 x2 nodes | Qwen3.6-27B | TP=2 x PP=2 (FlagCX) | 2 GPUs per node, see "Multi-node" |
 | W7900 | Qwen3.5-9B | TP=1 | |
@@ -240,3 +241,31 @@ to `torch.distributed`. The network is plain Ethernet, so this run checks functi
   byte-moving collectives need flagos-ai/sglang-plugin-FL#161; plain TP does not send them. v0.13.0's
   HIP adaptor also lacks `eventElapsedTime` (added in flagos-ai/FlagCX#679), so the FlagCX tuner
   (`FLAGCX_USE_TUNER=1`) cannot time collectives on AMD with it.
+
+## MLA models (DeepSeek-V2 style)
+
+DeepSeek-V2-Lite runs on 4x R9700 with the Triton attention backend (`--tp 4 --attention-backend triton --trust-remote-code`).
+SGLang's out-of-tree-platform branch passes `index_head_dim` to the MLA KV pool class, which the stock `MLATokenToKVPool` does
+not accept, so every MLA model failed while the KV cache was allocated; `PlatformFL.get_mla_kv_pool_cls` returns a thin
+subclass that takes and ignores it.
+
+With radeon_ops installed, the `mla_decode` feature of `SGLANG_FL_AMD_RADEON_OPS` (on by default) moves the decode attention of
+the absorbed-MLA shape (576-wide latent head, 512-wide value, bf16, page size 1) from the Triton kernel to radeon_ops' WMMA split-KV
+kernel, which reads SGLang's `kv_indptr` / `kv_indices` directly (CUDA-graph safe). Set `SGLANG_FL_AMD_RADEON_OPS=0` or leave
+`mla_decode` out of a comma list to keep the Triton kernel; `SGLANG_FL_AMD_MLA_MAX_LEN` (default 4096) only sizes the split policy.
+
+## GPT-OSS (MXFP4 experts) on one R9700
+
+GPT-OSS-20B (13.8 GB of MXFP4 weights) fits one 32 GB card. SGLang registers its `mxfp4` quantization only for CUDA and for
+AMD parts with native MXFP support (gfx950), so on gfx1201 the checkpoint did not even load ("Unknown quantization method:
+mxfp4"). With radeon_ops installed, the `mxfp4_moe` feature of `SGLANG_FL_AMD_RADEON_OPS` (on by default) registers a radeon
+`mxfp4` quantization whose MoE method keeps the experts packed and runs them on radeon_ops' GPT-OSS kernels (split-K GEMV for
+decode, grouped bf16 WMMA for larger batches, clamp-SwiGLU and expert biases included); attention (sinks, sliding windows),
+router and lm_head stay bf16 on the Triton attention backend. Limits: moe tensor parallelism and expert parallelism are not
+supported by this MoE method (single GPU, or data parallel replicas). Three other fixes were needed for this model on Radeon:
+hybrid sliding-window KV pools take the stock `_init_pools` branch (the out-of-tree branch built a plain MHA pool without
+`set_swa_loc`), the fused KV-cache write into the rotary kernel is switched off on HIP (the rotary implementations used here
+assert on it), and FlagGems' `minimum` is blacklisted in `amd.yaml` (it aborts on the CPU scalar of the sliding-window
+length). Greedy generations are identical to llama.cpp's MXFP4 GGUF on three of four test prompts (the fourth diverges after
+31 characters).
+

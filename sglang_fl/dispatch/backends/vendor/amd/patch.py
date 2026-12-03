@@ -307,18 +307,65 @@ def _patch_piecewise_guards() -> None:
 _THIN_MAX_ROWS = 8
 _THIN_FEW_ROWS = 2
 _THIN_MAX_N_MANY_ROWS = 2560
+# 3 or 4 rows: the lane-contiguous GEMV kernel (radeon_ops thin_gemv) for every N. On the matrices of Qwen3.6-27B at TP=2 (K 5120 to
+# 8704, N 5120 to 17408, cold weights) it needs 285 us where hipBLASLt needs 407 (N=17408), 146 against 166, 105 against 116 and
+# 55 against 67; the decode of 4 requests spent 213 us per GEMM in hipBLASLt's 128x128 tile kernel against 130 us at 1 or 2 rows.
+_THIN_GEMV_MAX_ROWS = 4
+
+
+# With a bias (GPT-OSS qkv_proj / o_proj): the bias is added in the GEMM epilogue, which also saves the copy that hipBLASLt'
+# addmm launches first. Measured on cold weights (24 layers in rotation, R9700): qkv 5120 x 2880 50 us against 55 to 62 for
+# 1 to 16 rows (and 130 us for hipBLASLt at 8), o_proj 2880 x 4096 41 us against 54 for 1 or 2 rows but 58 to 62 for more.
+_THIN_BIAS_MAX_ROWS = 16
+_THIN_BIAS_MIN_N_MANY_ROWS = 4096
+
+
+@functools.lru_cache(maxsize=1)
+def _thin_bias_available() -> bool:
+    try:
+        from radeon_ops import _ffi
+
+        return bool(_ffi.has_symbols("radeon_fg_thin_gemm_bias"))
+    except Exception:
+        return False
+
+
+@functools.lru_cache(maxsize=1)
+def _thin_gemv_available() -> bool:
+    try:
+        from radeon_ops.backends.hip.native import fg_thin_gemm
+
+        return hasattr(fg_thin_gemm, "thin_gemv") and fg_thin_gemm.has_symbols()
+    except Exception:
+        return False
 
 
 def _use_thin_gemm(x, weight, bias) -> bool:
-    if bias is not None or x.dim() != 2 or weight.dim() != 2:
+    if x.dim() != 2 or weight.dim() != 2:
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         return False
     rows, k = x.shape
     n = weight.shape[0]
-    if not 1 <= rows <= _THIN_MAX_ROWS or k % 8 != 0 or weight.shape[1] != k:
+    if k % 8 != 0 or weight.shape[1] != k:
         return False
-    if rows > _THIN_FEW_ROWS and n > _THIN_MAX_N_MANY_ROWS:
+    if bias is not None:
+        if (
+            bias.dtype != torch.bfloat16
+            or bias.dim() != 1
+            or bias.shape[0] != n
+            or not bias.is_contiguous()
+            or not _thin_bias_available()
+        ):
+            return False
+        if not 1 <= rows <= _THIN_BIAS_MAX_ROWS:
+            return False
+        if rows > _THIN_FEW_ROWS and n <= _THIN_BIAS_MIN_N_MANY_ROWS:
+            return False
+        return x.is_contiguous() and weight.is_contiguous()
+    if not 1 <= rows <= _THIN_MAX_ROWS:
+        return False
+    if rows > _THIN_FEW_ROWS and n > _THIN_MAX_N_MANY_ROWS and not (rows <= _THIN_GEMV_MAX_ROWS and _thin_gemv_available()):
         return False
     return x.is_contiguous() and weight.is_contiguous()
 
@@ -330,6 +377,14 @@ def _wrap_linear_apply(original):
             from . import radeon
 
             if radeon.feature_enabled("small_gemm"):
+                if bias is not None:
+                    from radeon_ops.backends.hip.native.fg_thin_gemm import thin_gemm_bias
+
+                    return thin_gemm_bias(x, weight, bias, x.dtype)
+                if _THIN_FEW_ROWS < x.shape[0] <= _THIN_GEMV_MAX_ROWS and x.shape[1] >= 1024 and _thin_gemv_available():
+                    from radeon_ops.backends.hip.native.fg_thin_gemm import thin_gemv
+
+                    return thin_gemv(x, weight, x.dtype)
                 import radeon_ops.flaggems as fg
 
                 thin = fg.tiny_k_gemm if x.shape[1] <= 256 else fg.tiny_n_gemm
@@ -351,6 +406,90 @@ def _patch_linear() -> None:
     wrapped = _wrap_linear_apply(original)
     wrapped._flagos_amd_patched = True
     UnquantizedLinearMethod.apply = wrapped
+
+
+# GPT-OSS router + top-k: the router linear (with bias), a softmax, two top-k kernels, a sum, a divide and two dtype
+# casts are about 8 launches and 30 us per layer in a decode step (each launch also costs a gap inside the HIP graph);
+# radeon_ops' fused router does the GEMV, the bias and the top-k in one kernel, plus a one-wave renormalisation.
+_GPTOSS_ROUTER_MAX_ROWS = 64
+
+
+def _wrap_gptoss_forward_normal(original, module):
+    def forward_normal(self, hidden_states, should_allreduce_fusion=False):
+        from . import radeon
+
+        router = getattr(self, "router", None)
+        x = hidden_states
+        if (
+            router is not None
+            and not torch.compiler.is_compiling()
+            and x.dim() == 2
+            and 1 <= x.shape[0] <= _GPTOSS_ROUTER_MAX_ROWS
+            and x.dtype == torch.bfloat16
+            and router.weight.dtype == torch.bfloat16
+            and router.weight.is_contiguous()
+            and getattr(router, "bias", None) is not None
+            and x.is_contiguous()
+            and not module.is_in_piecewise_cuda_graph()
+            and radeon.feature_enabled("gptoss_router")
+        ):
+            bias = getattr(router, "_flagos_fp32_bias", None)
+            # the fp32 copy of the bias is made in the first call outside CUDA-graph capture (the warm-up runs):
+            # a conversion captured in a graph would never execute, only be replayed
+            if bias is None and not torch.cuda.is_current_stream_capturing():
+                bias = router._flagos_fp32_bias = router.bias.detach().float().contiguous()
+            if bias is not None:
+                from radeon_ops.backends.hip.native.fg_moe_router import run_fg_moe_router
+                from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+                weights, ids = run_fg_moe_router(x, router.weight, self.top_k, 0.0, bias, renormalize=True)
+                out = self.experts(x, StandardTopKOutput(topk_weights=weights, topk_ids=ids, router_logits=None))
+                if self.tp_size > 1 and not should_allreduce_fusion:
+                    out = module.tensor_model_parallel_all_reduce(out)
+                return out.view(x.shape[0], x.shape[1])
+        return original(self, hidden_states, should_allreduce_fusion)
+
+    return forward_normal
+
+
+def _patch_gptoss_router() -> None:
+    try:
+        from sglang.srt.models import gpt_oss as module
+    except ImportError:
+        return
+    cls = getattr(module, "GptOssSparseMoeBlock", None)
+    if cls is None or getattr(cls.forward_normal, "_flagos_amd_patched", False) is True:
+        return
+    wrapped = _wrap_gptoss_forward_normal(cls.forward_normal, module)
+    wrapped._flagos_amd_patched = True
+    cls.forward_normal = wrapped
+
+
+# FlagGems' in-place RoPE kernel (apply_rotary_pos_emb_inplace_kernel) is wrong on Radeon for long inputs: one program per
+# token loads an element and the one it pairs with (the other half of the head) and stores the results into the same
+# buffer, with nothing ordering the threads of the program, so a store can land before the paired load. Up to about 300
+# tokens the timing happens to be safe; from about 500 tokens q and k come out rotated by wrong values (errors up to 7
+# against a torch reference) and differently on every run. GPT-OSS answers to long prompts then change from request to
+# request. The out-of-place kernel is bit-identical to the torch reference for 80 to 8000 tokens and costs the same.
+def _wrap_flagos_rotary(original):
+    def rotary_embedding_flagos(obj, query, key, cos, sin, position_ids, rotary_interleaved=False, inplace=True):
+        return original(obj, query, key, cos, sin, position_ids, rotary_interleaved, False)
+
+    return rotary_embedding_flagos
+
+
+def _patch_flagos_rotary() -> None:
+    try:
+        from sglang_fl.dispatch.backends.flagos.impl import rotary as module
+    except ImportError as e:
+        logger.warning("AMD RoPE patch: flagos rotary not found (%s)", e)
+        return
+    original = module.rotary_embedding_flagos
+    if getattr(original, "_flagos_amd_patched", False) is True:
+        return
+    wrapped = _wrap_flagos_rotary(original)
+    wrapped._flagos_amd_patched = True
+    module.rotary_embedding_flagos = wrapped
 
 
 # Qwen2/Qwen3.5 sparse MoE block. Its shared-expert gate is a plain torch.nn.Linear
@@ -562,12 +701,166 @@ def _patch_gdn_views() -> None:
         gdn.forward = wrapped
 
 
+# ------------------------------------------------------------------ MLA decode attention
+_MLA_V_DIM = 512
+_MLA_QK_DIM = 576
+_MLA_MAX_LEN = int(os.environ.get("SGLANG_FL_AMD_MLA_MAX_LEN", "4096"))
+
+
+def _mla_decode_eligible(q, k_buffer, v_buffer, o, logit_cap, sinks, xai_temperature_len, scales) -> bool:
+    """The absorbed-MLA decode call of the Triton backend (one 576-wide latent head, 512-wide value, bf16, no cap)."""
+    return (
+        q.dim() == 3
+        and q.shape[2] == _MLA_QK_DIM
+        and v_buffer.shape[-1] == _MLA_V_DIM
+        and k_buffer.shape[-1] == _MLA_QK_DIM
+        and k_buffer.dim() == 3
+        and k_buffer.shape[1] == 1
+        and o.shape[-1] == _MLA_V_DIM
+        and q.dtype == torch.bfloat16
+        and k_buffer.dtype == torch.bfloat16
+        and o.dtype == torch.bfloat16
+        and not logit_cap
+        and sinks is None
+        and (xai_temperature_len is None or xai_temperature_len <= 0)
+        and all(s is None or s == 1.0 for s in scales)
+    )
+
+
+def _wrap_decode_attention_fwd(original):
+    logged = []
+
+    def decode_attention_fwd(*args, **kwargs):
+        # (q, k_buffer, v_buffer, o, kv_indptr, kv_indices, attn_logits, attn_lse, num_kv_splits, max_kv_splits, sm_scale,
+        #  k_scale, v_scale, logit_cap=0, sinks=None, xai_temperature_len=-1)
+        from . import radeon
+
+        if len(args) >= 11 and radeon.feature_enabled("mla_decode"):
+            q, k_buffer, v_buffer, o, kv_indptr, kv_indices = args[:6]
+            logit_cap = kwargs.get("logit_cap", args[13] if len(args) > 13 else 0.0)
+            sinks = kwargs.get("sinks", args[14] if len(args) > 14 else None)
+            xai = kwargs.get("xai_temperature_len", args[15] if len(args) > 15 else -1)
+            if _mla_decode_eligible(q, k_buffer, v_buffer, o, logit_cap, sinks, xai, args[11:13]):
+                from radeon_ops.backends.hip.native.mla import run_mla_decode_csr
+
+                if not logged:
+                    logged.append(True)
+                    logger.info("AMD MLA decode attention runs on radeon_ops (q %s, latent cache %s)", tuple(q.shape), tuple(k_buffer.shape))
+                run_mla_decode_csr(q, k_buffer, kv_indptr, kv_indices, args[10], o, d_v=_MLA_V_DIM, max_len=_MLA_MAX_LEN)
+                return None
+        return original(*args, **kwargs)
+
+    return decode_attention_fwd
+
+
+def _patch_mla_decode() -> None:
+    """Route the Triton backend's MLA decode attention to radeon_ops (imported by the backend at construction)."""
+    from . import radeon
+
+    if not radeon.switch_enabled("mla_decode"):
+        return
+    try:
+        module = importlib.import_module("sglang.srt.layers.attention.triton_ops.decode_attention")
+        original = module.decode_attention_fwd
+    except (ImportError, AttributeError) as e:
+        logger.warning("AMD MLA decode patch: decode_attention_fwd not patched (%s)", e)
+        return
+    if getattr(original, "_flagos_amd_patched", False) is True:
+        return
+    wrapped = _wrap_decode_attention_fwd(original)
+    wrapped._flagos_amd_patched = True
+    module.decode_attention_fwd = wrapped
+
+
+def _patch_mxfp4() -> None:
+    """Register the radeon MXFP4 quantization (GPT-OSS experts) when SGLang has none for this platform."""
+    from . import radeon
+
+    if not radeon.switch_enabled("mxfp4_moe"):
+        return
+    try:
+        from . import mxfp4_moe
+
+        mxfp4_moe.register()
+    except Exception as e:  # pragma: no cover - sglang layout differences must not break the plugin
+        logger.warning("AMD MXFP4 registration failed (%s)", e)
+
+
+def _patch_swa_kv_pool() -> None:
+    """Hybrid sliding-window models (GPT-OSS) on the stock KV pools.
+
+    SGLang's out-of-tree-platform branch of ``_init_pools`` builds a plain ``MHATokenToKVPool`` for every model, but
+    a hybrid sliding-window model also needs the ``SWAKVPool`` wrapper (``set_swa_loc``, ``full_to_swa_index_mapping``) that
+    the stock branch creates, so serving such a model failed right after the KV cache allocation. For those models the
+    plugin lets ``_init_pools`` take the stock branch (the stock pool classes are what the AMD backend uses anyway).
+    """
+    try:
+        mixin = importlib.import_module("sglang.srt.model_executor.model_runner_kv_cache_mixin")
+        cls = mixin.ModelRunnerKVCacheMixin
+        original = cls._init_pools
+        platforms = importlib.import_module("sglang.srt.platforms")
+    except (ImportError, AttributeError) as e:
+        logger.warning("AMD SWA KV pool patch not applied (%s)", e)
+        return
+    if getattr(original, "_flagos_amd_patched", False) is True:
+        return
+
+    @functools.wraps(original)
+    def _init_pools(self, *args, **kwargs):
+        if not getattr(self, "is_hybrid_swa", False):
+            return original(self, *args, **kwargs)
+        platform = platforms.current_platform
+        had = "is_out_of_tree" in vars(platform)
+        saved = vars(platform).get("is_out_of_tree")
+        platform.is_out_of_tree = lambda: False
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            if had:
+                platform.is_out_of_tree = saved
+            else:
+                del platform.is_out_of_tree
+
+    _init_pools._flagos_amd_patched = True
+    cls._init_pools = _init_pools
+
+
+def _patch_fused_set_kv_buffer() -> None:
+    """Keep the KV-cache write out of the rotary kernel on HIP.
+
+    SGLang turns the fused ``set_kv_buffer`` into the rotary embedding on for every HIP device (it is meant for AITER's
+    kernel), but the rotary implementations the plugin uses on Radeon do not accept the fused argument and assert, which
+    stopped GPT-OSS at its first attention layer. The plain path (rotary, then a separate cache write) is used instead.
+    """
+    try:
+        utils = importlib.import_module("sglang.srt.models.utils")
+        original = utils.enable_fused_set_kv_buffer
+    except (ImportError, AttributeError) as e:
+        logger.warning("AMD fused set_kv_buffer patch not applied (%s)", e)
+        return
+    if getattr(original, "_flagos_amd_patched", False) is True:
+        return
+
+    def enable_fused_set_kv_buffer(forward_batch):
+        return False
+
+    enable_fused_set_kv_buffer._flagos_amd_patched = True
+    utils.enable_fused_set_kv_buffer = enable_fused_set_kv_buffer
+
+
 def patch() -> None:
     if torch.version.hip is None:
         return
     _patch_linear()
+    _patch_flagos_rotary()
     _patch_moe_block()
     _patch_gdn_views()
+    _patch_mla_decode()
+    _patch_mxfp4()
+    _patch_swa_kv_pool()
+    _patch_fused_set_kv_buffer()
+    # after the two above: importing gpt_oss binds enable_fused_set_kv_buffer by name, so it must see the patched one
+    _patch_gptoss_router()
     _patch_weak_ref_tensor()
     _patch_piecewise_guards()
     # import_module, not "import a.b.c as m": the triton_utils package re-exports

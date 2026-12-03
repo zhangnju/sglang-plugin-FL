@@ -78,6 +78,28 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+_MLA_KV_POOL_CLS = None
+
+
+def _mla_kv_pool_cls() -> type:
+    """``MLATokenToKVPool`` accepting the ``index_head_dim`` keyword.
+
+    SGLang's out-of-tree-platform branch of ``_init_pools`` passes ``index_head_dim`` (None for models without a sparse
+    indexer) to the class returned by ``get_mla_kv_pool_cls``, but the stock ``MLATokenToKVPool`` has no such parameter, so
+    every MLA model (DeepSeek-V2/V3, ...) died with a TypeError while the KV cache was being allocated.
+    """
+    global _MLA_KV_POOL_CLS
+    if _MLA_KV_POOL_CLS is None:
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+        class _PluginMLATokenToKVPool(MLATokenToKVPool):
+            def __init__(self, *args, index_head_dim=None, **kwargs):
+                super().__init__(*args, **kwargs)
+
+        _MLA_KV_POOL_CLS = _PluginMLATokenToKVPool
+    return _MLA_KV_POOL_CLS
+
+
 class PlatformFL(SRTPlatform):
     """FlagGems-based multi-chip platform for SGLang.
 
@@ -277,9 +299,7 @@ class PlatformFL(SRTPlatform):
             )
 
             return NPUMLATokenToKVPool
-        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-
-        return MLATokenToKVPool
+        return _mla_kv_pool_cls()
 
     def get_nsa_kv_pool_cls(self) -> type:
         if self._device_type == "npu":

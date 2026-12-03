@@ -26,11 +26,14 @@ prefer: flagos
 #   prompts). At the small M of decode steps (1 to 8 tokens) it is also much slower
 #   than hipBLASLt: Qwen3.6-27B TP4 decodes 26.6 tok/s with torch mm against 17.8
 #   with FlagGems mm at concurrency 1, and 156 against 73 at concurrency 8.
-# Setting the env SGLANG_FL_FLAGOS_BLACKLIST replaces this list, so include all three there.
+# minimum: FlagGems' version asserts that both operands live on the GPU, but SGLang's Triton attention backend clamps the
+# sliding-window lengths of a CUDA graph capture (GPT-OSS) with a CPU scalar tensor, which aborted the capture.
+# Setting the env SGLANG_FL_FLAGOS_BLACKLIST replaces this list, so include all four there.
 flagos_blacklist:
   - count_nonzero
   - mm
   - addmm
+  - minimum
 
 # With radeon_ops installed the AMD backend has its own topk, gemma_rms_norm and silu_and_mul;
 # try it first. (default.flagos' topk raises on every call, so topk would
